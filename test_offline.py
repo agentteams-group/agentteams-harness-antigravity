@@ -543,6 +543,80 @@ class Native(unittest.TestCase):
         client.sync.side_effect = sync
         self.assertEqual(gate.ask("Pick", ["A", "B"])["responses"][0]["selected"], ["1"])
 
+    def test_failed_turn_generation_and_retry_fence(self):
+        from task_recovery import Recovery
+        for outcome in ("verified", "unknown", "cancelled", "unavailable"):
+            with self.subTest(outcome=outcome):
+                db = sqlite3.connect(":memory:")
+                self.addCleanup(db.close)
+                b = bridge.Bridge(db, account.Login())
+                recovery = Mock(process="proc")
+                execution = dict(process_id="proc", instance_id="member", runtime="antigravity",
+                                 generation=1, state="active", checkpoint=dict(version=2,
+                                 operation=dict(state="unknown" if outcome == "unknown" else "verified")))
+                task = dict(task_id="id", room_id="!room:test", execution=execution, status="in_progress")
+                recovery.claim.return_value = dict(task=task, spec="task")
+                recovery.current.return_value = task
+                recovery.release_failed_turn.side_effect = lambda identity: Recovery.release_failed_turn(recovery, identity)
+                snapshot = dict(instance_id="member", tasks=[dict(team_id="team", task=task)])
+                def run():
+                    b.tasks(recovery, Mock(), "@worker:test", dict(AGENTTEAMS_AGENT_ROLE="worker"), snapshot)
+                error = bridge.acp.TransportClosed if outcome != "cancelled" else bridge.Stopped
+                with patch.object(b, "run", side_effect=error) as infer, \
+                        patch.object(bridge, "worker", return_value=dict(execution="id", context={})):
+                    if outcome == "cancelled":
+                        run()
+                        recovery.release_failed_turn.assert_not_called()
+                        continue
+                    if outcome == "unavailable":
+                        recovery.checkpoint.side_effect = [OSError("offline"), None]
+                        with self.assertRaises(OSError):
+                            run()
+                    else:
+                        with self.assertRaises(error):
+                            run()
+                    run()
+                    self.assertEqual(infer.call_count, 1)
+                    if outcome == "unknown":
+                        recovery.checkpoint.assert_not_called()
+                        continue
+                    self.assertTrue(recovery.checkpoint.call_args.kwargs["release"])
+                    self.assertEqual(recovery.checkpoint.call_args.kwargs["expected_identity"]["generation"], 1)
+                    count = recovery.checkpoint.call_count
+                    execution["generation"] += 1
+                    with self.assertRaises(error):
+                        run()
+                    run()
+                    self.assertEqual(infer.call_count, 2)
+                    self.assertEqual(recovery.checkpoint.call_count, count)
+
+    def test_old_waiter_is_retired_by_the_same_member(self):
+        db = sqlite3.connect(":memory:")
+        self.addCleanup(db.close)
+        first = bridge.Bridge(db, account.Login())
+        client = Mock()
+        gate = Interaction(client, "!one:test", "@bot:test", "@admin:test", {}, "@admin:test")
+        gate.receipts = first
+        client.sync.side_effect = [{"next_batch": "before"}, RuntimeError("transport lost")]
+        client.send_content.side_effect = ["$pending", OSError("offline")]
+        with self.assertRaises(OSError):
+            gate.ask(question="Pick")
+        pending = client.send_content.call_args_list[0].args[1]["org.agentteams.run"]["blocks"][0]
+        self.assertEqual(pending["status"], "pending")
+        restored = bridge.Bridge(db, account.Login())
+        sink = Mock()
+        restored.retire_waiters(sink, "@other:test")
+        sink.send_content.assert_not_called()
+        restored.retire_waiters(sink, "@bot:test")
+        restored.retire_waiters(sink, "@bot:test")
+        sink.send_content.assert_called_once()
+        room, content, txn = sink.send_content.call_args.args
+        self.assertEqual(room, "!one:test")
+        self.assertEqual(content["org.agentteams.run"]["blocks"][0], dict(pending, status="cancelled"))
+        self.assertEqual(txn, "agy/" + pending["confirmation_id"] + "/cancelled")
+        bridge.Bridge(db, account.Login()).retire_waiters(sink, "@bot:test")
+        sink.send_content.assert_called_once()
+
     def test_managed_recovery_delivery(self):
         import inbox
         import hashlib

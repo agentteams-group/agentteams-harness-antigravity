@@ -46,6 +46,34 @@ def checked_path(context, value):
     return path
 
 
+def output_index(context):
+    """Read existing output metadata as the file tool UID after re-claim."""
+    directory = checked_path(context, context["context"]["outputDirectory"])
+    rows = {}
+    if not directory.is_dir():
+        return rows
+    with os.scandir(directory) as entries:
+        for entry in entries:
+            if len(rows) >= 64:
+                break
+            if entry.name.startswith(".") or not entry.is_file(follow_symlinks=False):
+                continue
+            with os.fdopen(os.open(entry.path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
+                info = os.fstat(stream.fileno())
+                if stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and info.st_size <= 16 << 20:
+                    rows[entry.name] = dict(size=info.st_size, sha256=hashlib.file_digest(stream, "sha256").hexdigest())
+    return rows
+
+
+def protect_output(context, path):
+    """An interrupted turn may have left a valid deliverable or a partial file."""
+    directory = Path(context["context"]["outputDirectory"])
+    if context.get("resuming") and path.is_relative_to(directory) and path.exists():
+        current = context.get("_inspected", {}).get(str(path))
+        if not current or output_index(context).get(path.name, {}).get("sha256") != current or path.parent != directory:
+            raise ValueError("Inspect the recovered output with read_text before correcting it, or use a new filename.")
+
+
 def prepared_input(context, value):
     """Resolve only this agt task begin manifest, never a stale preparation."""
     info = context["context"]
@@ -91,7 +119,10 @@ def invoke(context, name, args):
             if item and (info.st_mode & 0o222 or len(body) != item.get("size")
                          or hashlib.sha256(body).hexdigest() != item.get("sha256")):
                 raise ValueError("prepared input changed")
-            return body.decode()
+            text = body.decode()
+            if context.get("resuming") and path.parent == Path(context["context"]["outputDirectory"]):
+                context.setdefault("_inspected", {})[str(path)] = hashlib.sha256(body).hexdigest()
+            return text
     path = checked_path(context, args["path"])
     data = args["text"].encode()
     info = context["context"]
@@ -99,6 +130,7 @@ def invoke(context, name, args):
             or not any(path != Path(info[key]) and path.is_relative_to(info[key])
                        for key in ("outputDirectory", "scratchDirectory"))):
         raise ValueError("invalid output")
+    protect_output(context, path)
     return save(path, data)
 
 
@@ -143,6 +175,7 @@ def run_python(context, args):
             (Path(tmp) / name).write_text(text, encoding="utf-8")
         if output:
             target = checked_path(context, directory / output)
+            protect_output(context, target)
             artifact = Path(tmp) / output
             artifact.touch()
         try:
@@ -159,5 +192,6 @@ def run_python(context, args):
         if output:
             if not 0 < artifact.stat().st_size <= 16 << 20:
                 raise ValueError("Missing or oversized output")
+            protect_output(context, target)
             message += "\n" + save(target, artifact.read_bytes())
         return "Python exited successfully. " + message

@@ -59,7 +59,9 @@ def main():
     initial = json.loads(sys.stdin.readline())
     remotes = remote.assigned(initial.pop("bindings", {}))
     if sys.argv[1:] == ["--prepare"]:
-        if initial.get("operation") == "catalog":
+        if initial.get("operation") == "output_index":
+            print(json.dumps(workspace.output_index(initial["context"])))
+        elif initial.get("operation") == "catalog":
             context = initial["context"]
             print(json.dumps(catalog(server.list_tools, context, remotes)))
         else:
@@ -88,7 +90,7 @@ def main():
                 text = workspace.invoke(context, name, arguments)
                 return dict(content=[dict(type="text", text=text)])
             except (ValueError, KeyError, TypeError, OSError) as exc:
-                return dict(isError=True, content=[dict(type="text", text=str(exc) if name == "run_python" and type(exc) is ValueError else "Check task path and size.")],
+                return dict(isError=True, content=[dict(type="text", text=str(exc) if type(exc) is ValueError and (name == "run_python" or str(exc).startswith("Inspect the recovered output")) else "Check task path and size.")],
                             _meta=dict(confirmed=True))
         if name != "task":
             return base_call(name, arguments, **kwargs)

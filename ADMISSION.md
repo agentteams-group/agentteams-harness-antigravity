@@ -93,3 +93,15 @@ That follow-up is not proof of in-plan rework (FLOW-15).
 - test_acp_protocol_failures injects ACP frames for disconnects, malformed
   replies, concurrent session IDs, authorization, quota, deadline and cancel.
   These do not require exhausting a subscription.
+
+## Restart checks
+
+An interrupted CSV delivery retained the same Task and advanced the execution
+generation. The previous adapter regenerated three existing outputs, so the
+run failed the restart gate even though its workflow continued. The adapter
+now inventories existing output files during recovery and requires an
+inspection before replacing one. A new process retires persisted waiters
+under the same Matrix actor. The retry fence delegates release of a closed
+transport to Core and permits one automatic release per task in this member
+store. The tests cover unknown effects, checkpoint service failure and
+duplicate discovery. A clean delivery alone is insufficient for this gate.

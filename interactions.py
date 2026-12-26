@@ -43,6 +43,7 @@ class Interaction:
         self.sender, self.config, self.admin = sender, config, admin
         self.cancelled = cancelled
         self.seen = set()
+        self.receipts = None
 
     def allowed(self, sender):
         if not sender or sender == self.own:
@@ -65,7 +66,12 @@ class Interaction:
         deadline = time.monotonic() + timeout
         cursor = self.client.sync(None, 0)["next_batch"]
         def send(status):
+            if self.receipts:
+                terminal = "cancelled" if status == "pending" else status
+                self.receipts.save_waiter(request, self.own, self.room, card(terminal), terminal)
             self.client.send_content(self.room, card(status), "agy/" + request + "/" + status)
+            if self.receipts and status != "pending":
+                self.receipts.clear_waiter(request)
         send("pending")
         event("antigravity.waiting_user", request_id=request)
         status = "cancelled"

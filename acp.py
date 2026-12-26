@@ -16,6 +16,14 @@ import account
 import tracing
 
 
+class TransportClosed(RuntimeError):
+    """The native process lost its stream before returning a result."""
+
+
+class PromptTimeout(TimeoutError):
+    pass
+
+
 class LoginRequired(Exception):
     pass
 
@@ -123,7 +131,7 @@ class Session:
             except queue.Empty:
                 continue
             if msg is None:
-                raise RuntimeError("ACP disconnected")
+                raise TransportClosed("ACP disconnected")
             data = msg.get("params", {})
             if "method" in msg:
                 if "id" in msg:
@@ -162,7 +170,7 @@ class Session:
             if not isinstance(msg.get("result"), dict):
                 raise RuntimeError("invalid ACP result")
             return msg["result"]
-        raise TimeoutError("ACP timeout")
+        raise PromptTimeout("ACP timeout")
 
 
 def turn(prompt, workspace, env, session=None, cancelled=lambda: False, approval=lambda _: None, adapter=None):

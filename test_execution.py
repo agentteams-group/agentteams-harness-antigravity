@@ -76,6 +76,26 @@ class Execution(unittest.TestCase):
         with self.assertRaises(ValueError):
             read(self.out / "unlisted")
 
+    def test_recovery_preserves_outputs_until_inspected(self):
+        existing = self.out / "report.txt"
+        existing.write_text("completed")
+        (self.out / "symlink").symlink_to(existing)
+        self.context["resuming"] = True
+        self.assertEqual(list(workspace.output_index(self.context)), ["report.txt"])
+        def correct():
+            workspace.invoke(self.context, "write_text", dict(path=str(existing), text="correction"))
+        with self.assertRaisesRegex(ValueError, "Inspect"):
+            correct()
+        with self.assertRaisesRegex(ValueError, "Inspect"):
+            self.execute('open("report.txt","w").write("overwrite")', output="report.txt")
+        self.assertEqual(workspace.invoke(self.context, "read_text", dict(path=str(existing))), "completed")
+        existing.write_text("another revision")
+        with self.assertRaisesRegex(ValueError, "Inspect"):
+            correct()
+        workspace.invoke(self.context, "read_text", dict(path=str(existing)))
+        correct()
+        self.assertEqual(existing.read_text(), "correction")
+
     def test_direct_delivery(self):
         result = self.execute("""from pptx import Presentation
 p = Presentation()
