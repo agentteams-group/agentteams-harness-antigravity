@@ -13,6 +13,7 @@ From this checkout, point AT at Core and initialize the Matrix transport.
 ```sh
 git -C "$AT" submodule update --init deepseek-harness
 docker buildx build --load --build-context at="$AT" -t agentteams/antigravity:dev .
+bash test_startup.sh agentteams/antigravity:dev
 docker run -i --rm --network none --tmpfs /var/lib/antigravity \
   --entrypoint /opt/venv/bin/python agentteams/antigravity:dev - -v < test_offline.py
 ```
