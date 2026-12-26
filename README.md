@@ -1,2 +1,80 @@
-# agentteams-harness-antigravity
-Native Google Antigravity runtime for AgentTeams
+# AgentTeams Antigravity Harness (experimental)
+
+Docker runtime for Manager, Leader and Worker. The official `agy` CLI chooses
+the account model and talks to Google over its supported native connection.
+No model API key or gateway model is configured. Availability and quota depend
+on the signed-in account. See [the tracking issue](https://github.com/agentscope-ai/AgentTeams/issues/2043).
+
+## Build and try
+
+Use matching AgentTeams Core and Dashboard revisions with Antigravity support.
+From this checkout, point AT at Core and initialize the Matrix transport.
+
+```sh
+git -C "$AT" submodule update --init deepseek-harness
+docker buildx build --load --build-context at="$AT" -t agentteams/antigravity:dev .
+bash test_startup.sh agentteams/antigravity:dev
+docker run -i --rm --network none --tmpfs /var/lib/antigravity \
+  --entrypoint /opt/venv/bin/python agentteams/antigravity:dev - -v < test_offline.py
+```
+
+Set `AGENTTEAMS_ANTIGRAVITY_IMAGE` on the Docker Controller to this image
+(use an immutable image reference in deployment). Create a member with runtime
+`antigravity`, omitting model and provider. A Leader uses a Worker resource.
+In Dashboard open Model Connections, select the member, request a sign-in
+link, sign in at Google and enter the single-use code only in the protected
+card. Alternatively request a card in a private Manager conversation.
+If Google requests extra account verification, follow the Google link in the
+submitting card, complete verification there and request a fresh sign-in.
+The challenge is transient. Never paste a verification link in chat.
+Check status on the card, or sign out before retiring a member. Submitting a
+new code or requesting sign-out pauses work across restarts. If either fails,
+retry sign-out to clear the CLI account or complete a fresh login to resume. Reauthorization
+is per member. No public callback listener is required.
+
+## Trust boundary
+
+* The Docker daemon, host administrators, Controller and image are trusted.
+  Docker host access can expose credentials. Keep the socket and account
+  volume out of shared mounts. Do not export the volume to AgentFS.
+* The Controller binds the private volume to the resource UID. Its root-owned
+  journal tracks Matrix cursors, delivery and per-room ACP session IDs. Only
+  the CLI identity (10301) and trusted root can access the private CLI home.
+  Removing a member does not delete the detached volume. Review retention
+  separately and revoke the account before removal.
+* A fixed agent profile excludes default tools. Native file and terminal
+  requests are denied. ACP approvals authorize one exact tool and argument
+  set. Assigned HTTP MCP services use the member consumer token only at
+  the configured gateway. Google credentials never enter that transport. The only MCP
+  transport is a fixed relay to the TeamHarness process running as UID 10302
+  with no new privileges. This process has member service credentials, never
+  the CLI home, authorization code or control socket.
+* Use only the pinned CLI version until the offline tool-surface test passes
+  for a replacement. The test substitutes a loopback response in a disposable
+  network-disabled container. It cannot establish Google account eligibility,
+  real usage, or a successful live collaboration.
+
+## Runtime behavior
+
+The Controller stores member configuration in AgentFS. The adapter reloads
+Matrix policy, assigned skills and MCP bindings every five seconds. Each
+turn uses the official CLI default model and a role-filtered TeamHarness
+catalog. Select an assigned HTTP MCP service with `remote_<name>` and
+empty arguments to discover its available tools. Only the configured
+gateway origin and matching server path are accepted.
+
+Matrix intake uses independent room sessions, durable input identities,
+device-bound Worker delivery and the common Task recovery APIs. In a
+verified private Manager room, request a sign-in card for the target member.
+Authorization must be completed in Dashboard. Never paste codes into chat.
+A first Manager without a usable account must be authorized in Dashboard.
+When the CLI reports an expired login or exhausted quota, the adapter
+pauses further calls across restarts. Wait for quota to reset when needed,
+then reconnect in Model Connections to resume. No fallback provider is used.
+The private volume is scoped to one member UID and stays on this Docker host.
+
+See [admission evidence](ADMISSION.md) before deploying. The adapter does
+not support encrypted Matrix rooms, arbitrary shell tools or a standalone
+model health probe. Account health stays unknown until live eligibility and
+model behavior are verified. Installing a fresh stack still requires an
+operator-provided image.

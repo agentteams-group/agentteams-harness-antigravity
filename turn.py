@@ -1,0 +1,219 @@
+"""Private context for one ACP turn. Never accept authority from model arguments."""
+import json
+import os
+from pathlib import Path
+import sys
+import time
+import tracing
+
+sys.path.insert(0, "/opt/agentteams/plugins/teamharness")
+from mcp.common import task_native
+
+from assets import worker
+from interactions import Interaction
+from runtime_observability import event
+from task_operation import tool_policy
+
+
+class Retired(Exception):
+    pass
+
+
+def prepare(role, msg, env):
+    def invoke(**fields):
+        return worker(env, fields)
+    room, source = msg["room_id"], msg["event_id"]
+    context = dict(role=task_native.native_role(role), sourceRoom=room, sourceEvent=source, sources=[],
+                   actor=env.get("AGENTTEAMS_MATRIX_USER_ID"))
+    packet = (msg.get("_task_protocol_meta") or {}).get("teamharness_coordination")
+    if packet:
+        packet = dict(packet)
+        if packet.get("id") and packet["kind"] not in ("assistant_digest", "task_persist"):
+            admission = task_native.invoke(dict(operation="admit_event", eventId=packet["id"],
+                                                nativeEventId=source))
+            if admission.get("active") is not True:
+                if any(admission.get(k) is True for k in ("settled", "reused", "replaced", "failed")):
+                    raise Retired()
+                raise RuntimeError("phase not admitted")
+            if packet["kind"] == "handoff":
+                packet["pending_task_ids"] = admission["pending_task_ids"]
+        prepared = invoke(operation="prepare_event", event=packet)
+        if prepared.get("ok") is False:
+            raise RuntimeError("task unavailable")
+        context.update(prepared)
+    elif source.startswith("$"):
+        frames = [dict(room_id=room, event_id=source, sender_id=msg["sender"])]
+        context["sources"] = task_native.invoke(dict(operation="sources", meta=dict(matrix_input_sources=frames)))
+        if env.get("AGENTTEAMS_CONTROLLER_URL"):
+            context.update(invoke(operation="room_context", room=room))
+    if msg.get("_leader_intake"):
+        context["leaderRoomInput"] = True
+    return context
+
+
+class Turn:
+    def __init__(self, env, client, msg, context, cancelled, identity=None, owner=None):
+        context["role"] = task_native.native_role(env["AGENTTEAMS_AGENT_ROLE"])
+        self.context = context
+        self.registrations = {"task": {"origin": "agentteams.common.task_native",
+                                       "entrypoint": str(Path(task_native.__file__).resolve())}}
+        self.env = env
+        self.metadata = {**(msg.get("_task_protocol_meta") or {}), "room_id": msg["room_id"],
+                         "event_id": msg["event_id"], **(identity or {})}
+        self.in_operation = False
+        self.failed = False
+        self.refresh = None
+        self.required_input = None
+        self.identity, self.owner = identity, owner
+        self.terminal = None
+        self.cancelled = cancelled
+        self.allowed = {}
+        self.interaction = None
+        self.bindings = {}
+        if env.get("TEAMHARNESS_RUNTIME_CONFIG"):
+            import yaml
+            config = yaml.safe_load(Path(env["TEAMHARNESS_RUNTIME_CONFIG"]).read_bytes())
+            if context["role"] in ("manager", "leader") and env.get("AGENTTEAMS_CONTROLLER_URL"):
+                scope = (config.get("team") or {}).get("name") if context["role"] == "leader" else None
+                context["roster"] = worker(env, dict(operation="roster", role=context["role"], team=scope))
+            self.bindings = {"desired": {"mcpServers": (config.get("desired") or {}).get("mcpServers", [])}}
+            admin = "@" + env.get("AGENTTEAMS_ADMIN_USER", "admin") + ":" + env["AGENTTEAMS_MATRIX_DOMAIN"]
+            self.interaction = Interaction(client, msg["room_id"], env["AGENTTEAMS_MATRIX_USER_ID"],
+                                           msg["sender"], config, admin, cancelled)
+
+    def permission(self, data):
+        if self.failed or self.refresh or self.terminal or not self.interaction:
+            return None
+        if self.required_input:
+            from journal import evidence
+            evidence(self.session, self.required_input)
+            self.required_input = None
+        choice = self.interaction.permission(data)
+        if choice and any(o["kind"] == "allow_once" and o["optionId"] == choice for o in data["options"]):
+            tool = data["toolCall"]
+            self.allowed[tool["toolCallId"]] = tool["rawInput"]
+        return choice
+
+    def claim(self, name, args):
+        # Bind approval to one exact invocation even if a server reconnects.
+        for key, granted in list(self.allowed.items()):
+            if granted == {"ServerName": "team", "ToolName": name, "Arguments": args}:
+                del self.allowed[key]
+                return key
+        raise PermissionError("missing one-shot permission")
+
+    def prompt(self, text):
+        context = self.context
+        if context.get("fact"):
+            visible = task_native.invoke(dict(operation="model_context", context=context["context"]))
+            text += "\n" + context["fact"] + "\n" + json.dumps(visible, ensure_ascii=False)
+        if context.get("sources") and context["role"] in ("manager", "leader"):
+            text += "\nThe current input is bound automatically. Omit inputId when creating its task."
+        if context.get("roster"):
+            text += "\nRegistered public team identities:\n" + json.dumps(context["roster"], ensure_ascii=False)
+        if context.get("planning"):
+            text += "\nPlan these admitted tasks with an overview: " + json.dumps(context["planning"])
+        admission = task_native.invoke(dict(operation="canonical_admit", context=context))
+        if admission.get("ok") is not True:
+            raise RuntimeError("canonical operation requires verification")
+        if admission.get("receipts"):
+            text += "\nConfirmed earlier effects. Do not repeat.\n" + json.dumps(admission["receipts"])
+        tools = worker(self.env, dict(operation="catalog", context=context, bindings=self.bindings))
+        return ("Use call_mcp_tool with ServerName team, ToolName and Arguments. Available tools:\n"
+                + json.dumps(tools, ensure_ascii=False, separators=(",", ":")) + "\n" + text)
+
+    def dispatch(self, request, forward):
+        if request.get("method") != "tools/call":
+            return forward(request)
+        params = request["params"]
+        name, args = params["name"], params.get("arguments") or {}
+        key = self.claim(name, args)
+        if self.terminal or self.cancelled():
+            raise InterruptedError()
+        if name == "ask_human":
+            result = self.interaction.ask(args["question"], args.get("options", []))
+            return dict(id=request["id"], jsonrpc="2.0", result=dict(isError=result is None,
+                        content=[dict(type="text", text=json.dumps(result, ensure_ascii=False))]))
+        started = int(time.time()*1000)
+        self.controls.progress(name, key, args, started)
+        self.in_operation = True
+        try:
+            with tracing.tool(self, name, key, args) as finish:
+                response = self.execute(request, forward, name, key, args)
+                finish(response["result"])
+                self.controls.progress(name, key, args, started, response["result"].get("content"),
+                                       response["result"].get("isError", False))
+                return response
+        except Exception:
+            self.controls.progress(name, key, args, started, failed=True)
+            self.failed = True
+            raise
+        finally:
+            self.in_operation = False
+
+    def execute(self, request, forward, name, key, args):
+        operation = None
+        message = self.identity and "event_key" in self.identity
+        delegated = tool_policy(self.registrations.get(name))["mode"] == "delegate"
+        if self.identity and delegated:
+            if message:
+                self.owner.message_current(self.identity)
+            else:
+                self.owner.tools_current(self.identity)
+        if self.identity and not delegated:
+            begin = self.owner.message_begin_tools if message else self.owner.begin_tools
+            operation = begin(self.identity, [dict(id=key, name=name, arguments=args)])
+            if message:
+                self.owner.message_pending_tools(self.identity, operation)
+            else:
+                self.owner.tools_current(self.identity, verification=True)
+        response = forward(request)
+        result = response["result"]
+        if operation:
+            finish = self.owner.message_finish_tools if message else self.owner.finish_tools
+            if result.get("isError") and not result.get("_meta", {}).get("confirmed"):
+                raise RuntimeError("unknown tool effect")
+            finish(self.identity, operation, [dict(id=key, content=result["content"],
+                   status="error" if result.get("isError") else "success")])
+            self.record.checkpoint()
+        event("antigravity.tool", tool=name, failed=bool(result.get("isError")))
+        if delegated:
+            meta = result.pop("_meta", {})
+            self.context.update(meta.get("update") or {})
+            if meta.get("refreshed"):
+                self.refresh = meta["refreshed"]
+            if meta.get("phaseComplete") and meta.get("receiptId"):
+                self.terminal = meta
+            if self.terminal or self.refresh:
+                self.marker.touch()
+        return response
+
+
+def serve_tools(peer, process, turn, done):
+    """Keep large trusted inputs on anonymous pipes, outside CLI argv and HOME."""
+    def forward(request):
+        process.stdin.write((json.dumps(request) + "\n").encode())
+        process.stdin.flush()
+        if "id" not in request:
+            return None
+        response = json.loads(process.stdout.readline())
+        if response.get("id") != request["id"]:
+            raise ValueError("mismatched MCP id")
+        return response
+
+    forward(dict(method="native/context", params=turn.context if turn else {}, bindings=turn.bindings if turn else {}))
+    with peer.makefile("rb") as stream:
+        for line in stream:
+            if done.is_set():
+                break
+            request = json.loads(line)
+            try:
+                if request.get("method") == "native/context":
+                    raise PermissionError()
+                response = turn.dispatch(request, forward) if turn else forward(request)
+            except Exception as error:
+                event("antigravity.tool_failed", reason=type(error).__name__)
+                response = dict(jsonrpc="2.0", id=request.get("id"),
+                                error=dict(code=-32603, message="Tool unavailable. Verify execution before retrying."))
+            if response:
+                peer.sendall((json.dumps(response) + "\n").encode())
