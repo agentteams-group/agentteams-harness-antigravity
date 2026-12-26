@@ -1,0 +1,158 @@
+"""One unmodified agy process per turn. Only ACP text crosses into chat."""
+import contextlib
+import json
+import os
+from pathlib import Path
+import queue
+import signal
+import socket
+import subprocess
+import tempfile
+import threading
+import time
+
+import account
+
+
+class LoginRequired(Exception):
+    pass
+
+
+class QuotaExhausted(Exception):
+    pass
+
+
+@contextlib.contextmanager
+def isolated_tools(env, workspace):
+    # The CLI only gets the path to a one-turn Unix socket. Tool processes
+    # cannot traverse this directory and never inherit the CLI's HOME.
+    with tempfile.TemporaryDirectory(dir="/run") as directory, socket.socket(socket.AF_UNIX) as server:
+        path = directory + "/mcp"
+        server.bind(path)
+        os.chown(path, account.LOGIN_UID, account.LOGIN_UID)
+        os.chown(directory, 0, account.LOGIN_UID)
+        os.chmod(directory, 0o710)
+        server.listen(1)
+        server.settimeout(0.25)
+        done = threading.Event()
+
+        def accept():
+            while not done.is_set():
+                try:
+                    peer, _ = server.accept()
+                except TimeoutError:
+                    continue
+                with peer:
+                    with subprocess.Popen(
+                        ["/usr/bin/setpriv", "--no-new-privs", "/opt/venv/bin/python", "-I",
+                         "/opt/at/tools.py"], cwd=workspace, env=env, start_new_session=True,
+                        user=account.TOOL_UID, group=account.TOOL_UID, extra_groups=[],
+                        stdin=peer, stdout=peer, stderr=subprocess.DEVNULL,
+                    ) as proc:
+                        while proc.poll() is None and not done.wait(.1):
+                            pass
+                        if proc.poll() is None:
+                            os.killpg(proc.pid, signal.SIGKILL)
+
+        thread = threading.Thread(target=accept, daemon=True)
+        thread.start()
+        try:
+            yield {"name": "team", "command": "/opt/venv/bin/python",
+                   "args": ["-I", "/opt/at/relay.py", path], "env": []}
+        finally:
+            done.set()
+            thread.join(2)
+
+
+class Session:
+    def __init__(self, proc, cancelled, approval):
+        self.proc = proc
+        self.cancelled = cancelled
+        self.approval = approval
+        self.events = queue.Queue(maxsize=256)
+        self.seq = 0
+        self.answer = []
+        self.session = None
+        threading.Thread(target=self.read, daemon=True).start()
+
+    def read(self):
+        try:
+            for line in self.proc.stdout:
+                self.events.put(json.loads(line))
+        finally:
+            self.events.put(None)
+
+    def send(self, **data):
+        self.proc.stdin.write((json.dumps({"jsonrpc": "2.0", **data}) + "\n").encode())
+        self.proc.stdin.flush()
+
+    def rpc(self, method, **params):
+        self.seq += 1
+        self.send(id=self.seq, method=method, params=params)
+        deadline = time.monotonic() + (1800 if method == "session/prompt" else 60)
+        while time.monotonic() < deadline:
+            if self.cancelled():
+                if self.session:
+                    self.send(method="session/cancel", params={"sessionId": self.session})
+                raise InterruptedError()
+            try:
+                msg = self.events.get(timeout=.5)
+            except queue.Empty:
+                continue
+            if msg is None:
+                raise RuntimeError("ACP disconnected")
+            data = msg.get("params", {})
+            if "method" in msg:
+                if "id" in msg:
+                    if msg["method"] == "session/request_permission":
+                        choice = {"outcome": "cancelled"}
+                        if self.session and data.get("sessionId") == self.session:
+                            option = self.approval(data)
+                            if option:
+                                choice = {"outcome": "selected", "optionId": option}
+                        self.send(id=msg["id"], result={"outcome": choice})
+                    else:
+                        self.send(id=msg["id"], error={"code": -32601, "message": "unsupported"})
+                elif (msg["method"] == "session/update" and method == "session/prompt"
+                      and data.get("sessionId") == self.session):
+                    update = data.get("update", {})
+                    if update.get("sessionUpdate") == "agent_message_chunk":
+                        self.answer.append(update.get("content", {}).get("text", ""))
+                continue
+            if msg.get("id") != self.seq:
+                continue
+            if "error" in msg:
+                error = msg["error"]
+                if error.get("code") == -32000:
+                    raise LoginRequired()
+                if any(x in str(error).lower() for x in ("quota", "resource_exhausted", "429")):
+                    raise QuotaExhausted()
+                raise RuntimeError("ACP request failed")
+            return msg["result"]
+        raise TimeoutError("ACP timeout")
+
+
+def turn(prompt, workspace, env, session=None, cancelled=lambda: False, approval=lambda _: None):
+    with isolated_tools(env, workspace) as mcp, account.launch(
+        "acp", "--agent", "agentteams", "--disable-telemetry", "--log-file", "/dev/null"
+    ) as proc:
+        try:
+            rpc = Session(proc, cancelled, approval)
+            init = rpc.rpc("initialize", protocolVersion=1, clientCapabilities={})
+            if init["protocolVersion"] != 1:
+                raise RuntimeError("unsupported ACP version")
+            config = dict(cwd="/opt/at/empty", mcpServers=[mcp])
+            if session:
+                rpc.rpc("session/load", sessionId=session, **config)
+            else:
+                session = rpc.rpc("session/new", **config)["sessionId"]
+            rpc.session = session
+            # Prefix all input, including slash commands, with a trusted role.
+            text = "AgentTeams role: " + env["AGENTTEAMS_AGENT_ROLE"] + "\n" + prompt
+            result = rpc.rpc("session/prompt", sessionId=session, prompt=[{"type": "text", "text": text}])
+            if result.get("stopReason") != "end_turn" or not rpc.answer:
+                raise RuntimeError("incomplete ACP turn")
+            return session, "".join(rpc.answer), result.get("usage")
+        finally:
+            if proc.poll() is None:
+                os.killpg(proc.pid, signal.SIGKILL)
