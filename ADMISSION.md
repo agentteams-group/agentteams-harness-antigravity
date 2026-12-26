@@ -49,3 +49,23 @@ mixed direction with an admitted partner. Test independent reminders,
 stale generations, cancellation, corrections and duplicate input, recovery
 after replacement, switching away and back, and a fresh installation.
 Do not use this candidate as the default until those gates are met.
+
+## Docker execution and negative cases (Core 1166175fb)
+
+A signed-in Pro test stack used Neon Low with a local test-only selector.
+Two Workers ran in parallel. One ran six Python tests, the other generated
+an editable PPTX. The Leader returned all three files via the Manager DM.
+All three Matrix media downloads matched the task artifact digests.
+A separate correction task returned one PPTX with a caption, verified by
+filename, digest, rendered pages and the six official speaking positions.
+That follow-up is not proof of in-plan rework (FLOW-15).
+
+- FLOW-09–11, 19–23: offline checks for duplicate delivery, corrupt saved
+  results, stale contexts, rejected votes, cancellation, expiry and replay.
+- FLOW-24–27, 32: direct file delivery above plus disposable Linux tests
+  for missing, partial and oversized outputs, timeout, cross-task reads,
+  path traversal, blocked subprocess/network access and successful retry.
+- Real Docker checks used a disposable login volume, invalid code, wrong
+  member identity and stopped tool children before container name reuse.
+  Auth expiry and provider quota exhaustion were injected, not induced on
+  a real account. No throughput ceiling or full admission is claimed.
