@@ -9,7 +9,7 @@ from matrix_channel import matrix_events, matrix_transaction_id
 from runtime_observability import event
 from task_coordination import include_task_rooms, requires_room_history
 from task_recovery import RecoveryConflict
-from turn import Retired
+from turn import Retired, is_phase
 from controls import Stopped
 from worker_handoff import recovery_scanned
 from worker_matrix_delivery import confirm_bound
@@ -236,7 +236,7 @@ class Managed:
             return matrix.message_complete(identity)
         if answer.strip() == "NO_REPLY":
             from mcp.common.task_native import invoke
-            if packet.get("id") and packet["kind"] not in ("assistant_digest", "task_persist"):
+            if is_phase(packet):
                 status = invoke(dict(operation="admit_event", action="retry", eventId=packet["id"],
                                      nativeEventId=msg["event_id"]))
                 if not any(status.get(k) is True for k in ("settled", "retry_queued", "reused", "replaced", "failed")):

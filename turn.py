@@ -19,6 +19,10 @@ class Retired(Exception):
     pass
 
 
+def is_phase(packet):
+    return packet.get("kind") in ("handoff", "task_submitted", "main_task_ready")
+
+
 def prepare(role, msg, env):
     def invoke(**fields):
         return worker(env, fields)
@@ -28,7 +32,7 @@ def prepare(role, msg, env):
     packet = (msg.get("_task_protocol_meta") or {}).get("teamharness_coordination")
     if packet:
         packet = dict(packet)
-        if packet.get("id") and packet["kind"] not in ("assistant_digest", "task_persist"):
+        if is_phase(packet):
             admission = task_native.invoke(dict(operation="admit_event", eventId=packet["id"],
                                                 nativeEventId=source))
             if admission.get("active") is not True:

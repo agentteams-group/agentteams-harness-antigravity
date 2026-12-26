@@ -33,9 +33,14 @@ sanitized progress notice. Live provider error mapping remains unverified.
 
 ## Release gate
 
-A real account did not clear provider eligibility. No inference, quota
-consumption, successful credential reuse, revocation or subscription tier
-has been certified. Live acceptance is 0/10 simple and 0/10 complex runs.
+A signed-in Docker stack with Core dd451d07e executed live Manager
+messages and the debate squad's Leader plan and Worker submissions.
+After restart, a pending assignment ran without a second sign-in. Only
+handoff, task_submitted and main_task_ready need phase admission.
+Ordinary task_assigned packets still pass through prepare_event.
+
+These smoke checks do not certify free-tier access, billing, revocation
+or formal admission. Guide counts remain 0/10 simple and 0/10 complex.
 Run both guide cases with one Manager, one Leader and two Workers from
 fresh Human events. Record the resulting task graph, tool history, trace,
 elapsed time, user-visible results and artifact digests. Check the 300 s and
