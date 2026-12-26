@@ -75,6 +75,20 @@ class Native(unittest.TestCase):
         self.assertEqual(account.login_failure(b"not currently available in your location"),
                          {"reason": "region_unavailable"})
 
+    def test_leader_dm_is_not_a_worker_room(self):
+        path = Mock()
+        for role in ("team_leader", "worker", "manager"):
+            path.read_bytes.return_value = json.dumps({
+                "member": {"role": role, "personalRoomId": "!original:test"},
+                "team": {"leaderDmRoomId": "!assistant:test", "teamRoomId": "!team:test"},
+            }).encode()
+            with patch.dict(os.environ, AGENTTEAMS_AGENT_ROLE=role), patch.object(
+                bridge, "project", return_value={"channels": {"matrix": {}}}
+            ):
+                _, _, rooms, _ = bridge.runtime(path, "member")
+            self.assertEqual(rooms["!original:test"], "personal")
+            self.assertEqual(rooms.get("!assistant:test"), "personal" if role == "team_leader" else None)
+
     def test_login(self):
         self.assertFalse(account.signed_in())
         login = account.Login()

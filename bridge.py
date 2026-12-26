@@ -52,6 +52,10 @@ def runtime(path, name):
     rooms = {}
     if member.get("personalRoomId"):
         rooms[member["personalRoomId"]] = "personal"
+    # A promoted worker retains its original room. The team's assistant
+    # conversation is a separate DM governed by the same Matrix DM policy.
+    if role == "team_leader" and team.get("leaderDmRoomId"):
+        rooms[team["leaderDmRoomId"]] = "personal"
     if team.get("teamRoomId") and role != "manager":
         rooms[team["teamRoomId"]] = "team"
     agents = {m["matrixUserId"] for m in team.get("members", []) if m.get("matrixUserId") and m.get("role") != "human"}
