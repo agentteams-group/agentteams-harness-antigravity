@@ -10,7 +10,7 @@ from runtime_observability import event
 from task_coordination import include_task_rooms, requires_room_history
 from task_recovery import RecoveryConflict
 from turn import Retired, is_phase
-from controls import Stopped
+from controls import Stopped, reply_fields
 from worker_handoff import recovery_scanned
 from worker_matrix_delivery import confirm_bound
 from worker_matrix_history import history_blocking
@@ -104,6 +104,10 @@ def parse(room, raw, rooms, own, agents, transport, *, leader=False):
     payload = {"rooms": {"join": {room: {"timeline": {"events": [raw]}}}}}
     messages = matrix_events(payload, rooms, own, agents)
     if messages:
+        if sender not in agents and (direct or own in (content.get("m.mentions") or {}).get("user_ids", [])):
+            messages[0]["_addressed"] = True
+        if direct and sender not in agents:
+            messages[0]["_direct_agent"] = own
         return "message", None, messages[0]
 
 
@@ -192,6 +196,17 @@ class Managed:
                     if work.get("task_id") == tid and not row.get("native_commit"):
                         self.bridge.assignments[work["team_id"], tid] = msg
                     continue
+                if not msg.get("coordination_session") and rooms[room] != "personal":
+                    with self.bridge.lock:
+                        active = [run for run in self.bridge.task_runs.values() if run.msg["room_id"] == room]
+                    if len(active) > 1:
+                        continue
+                    if active:
+                        import yaml
+                        from pathlib import Path
+                        config = yaml.safe_load(Path(env["TEAMHARNESS_RUNTIME_CONFIG"]).read_bytes())
+                        if active[0].offer(self.matrix, config, key, msg):
+                            continue
                 session = msg.get("coordination_session") or room
                 if session in selected:
                     continue
@@ -246,7 +261,7 @@ class Managed:
         def bind(checkpoint):
             saved = matrix.message_checkpoint(identity, checkpoint)
             confirm_bound(saved["execution"], identity, "antigravity", checkpoint)
-        content = {"m.relates_to": {"m.in_reply_to": {"event_id": msg["event_id"]}}}
+        content = reply_fields(msg)
         sent = publish_raw_saved(client, room, answer, claim["execution"]["checkpoint"],
                                  self.own, bind, content=content, legacy_transaction_id=matrix_transaction_id)
         matrix.message_delivered(identity, sent)

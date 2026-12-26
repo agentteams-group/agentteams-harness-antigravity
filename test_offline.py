@@ -228,6 +228,136 @@ class Native(unittest.TestCase):
         with self.assertRaises(PermissionError):
             turn.claim("run_python", args["Arguments"])
 
+    def test_progress_replaces_only_its_own_event(self):
+        client = Mock()
+        client.send_content.side_effect = ["$first", "$second", "$done", "$failed", TimeoutError(), "$only"]
+        msg = dict(room_id="!one:test", event_id="$source")
+        controls = bridge.Controls(client, msg, None, None)
+        for key in ("a", "b"):
+            controls.progress("read_text", key, {}, 100)
+        controls.progress("read_text", "b", {}, 100, result="ok")
+        controls.progress("read_text", "a", {}, 100, result="error", failed=True)
+        controls.progress("task", "c", {}, 100)
+        controls.progress("task", "c", {}, 100, result="confirmed")
+        calls = [call.args[1] for call in client.send_content.call_args_list]
+        for index, original, state in [(2, "$second", "succeeded"), (3, "$first", "failed")]:
+            packet = calls[index]
+            self.assertEqual(packet["m.relates_to"], {"rel_type": "m.replace", "event_id": original})
+            edited = packet["m.new_content"]
+            self.assertEqual(edited["m.relates_to"]["m.in_reply_to"]["event_id"], "$source")
+            self.assertEqual(edited["org.agentteams.run"], packet["org.agentteams.run"])
+            self.assertEqual(edited["org.agentteams.run"]["blocks"][0]["status"], state)
+        self.assertNotIn("m.new_content", calls[-1])
+
+    def test_live_workbench_receipts(self):
+        from tempfile import TemporaryDirectory
+        client = Mock()
+        client.send_content.return_value = "$original"
+        controls = bridge.Controls(client, dict(room_id="!room", event_id="$event"), None, None)
+        def block():
+            content = client.send_content.call_args.args[1]
+            self.assertLess(len(json.dumps(content, ensure_ascii=False).encode()), 65536)
+            return content["org.agentteams.run"]["blocks"][0]
+        with TemporaryDirectory() as root:
+            controls.output = root
+            path = Path(root) / "demo.py"
+            args = dict(path=str(path), text="代码🙂\n" * 4000, password="never-export")
+            controls.progress("write_text", "w", args, 100)
+            self.assertEqual(block()["tool_name"], "write_file")
+            self.assertEqual(block()["arguments"]["path"], str(path))
+            self.assertNotIn("never-export", str(block()))
+            self.assertTrue(block()["arguments"]["truncated"])
+            self.assertEqual(block()["file_activity"]["line_count"], 4000)
+            path.write_text(args["text"])
+            controls.progress("write_text", "w", args, 100, [dict(text="ok")])
+            self.assertEqual(block()["file_activity"]["path"], "demo.py")
+            for failed in (True, False):
+                key = str(failed)
+                script = dict(script="demo.py")
+                controls.progress("run_python", key, script, 200)
+                self.assertEqual(block()["arguments"]["command"], "python -IB demo.py")
+                (Path(root) / ("clip.webm" if failed else "deck.pptx")).write_bytes(b"demo")
+                controls.progress("run_python", key, script, 200, [dict(text="完成" * 8000)], failed)
+                if failed:
+                    self.assertNotIn("file_activity", block())
+                else:
+                    self.assertEqual(block()["file_activity"]["path"], "deck.pptx")
+            controls.progress("task", "submit", {"action": "submit"}, 300, [dict(text='{"ok":true}')])
+            self.assertEqual(block()["tool_name"], "teamharness.task")
+            self.assertFalse(block()["result"]["isError"])
+
+    def test_preview_throttle_and_private_boundaries(self):
+        client = Mock()
+        client.send_content.side_effect = ["$one", "$two"]
+        msg = dict(room_id="!one", event_id="$parent", _addressed=True)
+        controls = bridge.Controls(client, msg, None, None)
+        for text in ("NO_", "NO_REPLY", "[secure_input:", "[secure_input:abc]", "PUBLIC_REPLY"):
+            controls.stream([text])
+        msg["_task_protocol_meta"] = dict(private_inspection=True)
+        controls.stream(["private"])
+        del msg["_task_protocol_meta"]
+        client.send_content.assert_not_called()
+        controls.stream(["初稿"])
+        controls.stream(["初稿", "更新"])
+        self.assertEqual(client.send_content.call_count, 1)
+        controls.stream(["初稿", "更新"], final=True)
+        edit = client.send_content.call_args.args[1]
+        self.assertEqual(edit["m.relates_to"]["event_id"], "$one")
+        self.assertEqual(edit["m.new_content"]["body"], "初稿更新")
+        self.assertTrue(edit["m.new_content"]["org.agentteams.answer_preview"])
+
+    def test_private_controls_verify_author_target_and_membership(self):
+        client, receipts = Mock(), Mock()
+        msg = dict(room_id="!one", event_id="$parent", _direct_agent="@bot:x", sender="@admin:x")
+        joined = dict(joined={"@bot:x": {}, "@admin:x": {}})
+        client.request.side_effect = [joined, dict(next_batch="p")]
+        with bridge.Controls(client, msg, None, None, receipts) as controls:
+            target = dict(action="steer", run_id=controls.run, agent_id="@bot:x")
+            content = {"msgtype": "m.text", "body": "change", "com.agentteams.control": target}
+            row = dict(type="m.room.message", content=content, sender="@admin:x", event_id="$one")
+            page = dict(chunk=[dict(row, sender="@other:x"), dict(row, room_id="!other"),
+                               dict(row, content={**content, "m.new_content": {}}),
+                               dict(row, content={**content, "com.agentteams.control": dict(target, run_id="wrong")}),
+                               row, row], end="next")
+            client.request.side_effect = [page, joined, page, dict(joined={})]
+            self.assertFalse(controls.poll())
+            self.assertEqual(len(controls.waiting), 1)
+            controls.accepted(1)
+            with self.assertRaises(PermissionError):
+                controls.poll(force=True)
+        receipts.clear_waiter.assert_called_once()
+        self.assertEqual(client.send_content.call_args.args[1]["com.agentteams.execution"]["status"], "completed")
+
+    def test_task_supplement_requires_native_receipt(self):
+        import inbox
+        member, sender = "@dev:test", "@admin:test"
+        config = dict(team=dict(name="team", admin=dict(matrixUserId=sender)), member=dict(matrixUserId=member))
+        msg = dict(room_id="!room", sender=sender, event_id="$source")
+        task = dict(task_id="exec", generation=2, team_id="team")
+        store = Mock()
+        matrix = store.managed.matrix
+        matrix.message_claim.return_value = dict(recovery="resume", identity=task)
+        controls = bridge.Controls(Mock(), msg, task, Mock(), store)
+        raw = dict(type="m.room.message", sender=sender, event_id="$more",
+                   content={"msgtype": "m.text", "body": "change", "m.mentions": {"user_ids": [member]}})
+        source = inbox.parse("!room", raw, {"!room": "team"}, member, set(), {})[2]
+        self.assertFalse(controls.offer(matrix, config, "k", dict(source, room_id="!elsewhere")))
+        self.assertFalse(controls.offer(matrix, config, "k", dict(source, sender="@other:test")))
+        for _ in range(2):
+            self.assertTrue(controls.offer(matrix, config, "k", source))
+        matrix.message_claim.assert_called_once_with("k")
+        self.assertEqual(controls.run, "task:team:exec:2")
+        self.assertEqual(json.loads(controls.begin_batch()), [dict(sender=sender, event_id="$more", body="change")])
+        matrix.native_input.return_value = {"input": {"native_commit": {"native_ref": "ref", "native_digest": "proof"}}}
+        matrix.native_current.side_effect = [False, False, True, True]
+        with self.assertRaises(bridge.RecoveryConflict):
+            controls.accepted(1, "ref", "proof")
+        matrix.message_cancel.assert_not_called()
+        controls.accepted(1, "ref", "proof")
+        matrix.message_cancel.assert_called_once_with(task)
+        self.assertEqual(bridge.reply_fields({**msg, "_run_id": controls.run})["org.agentteams.run"]
+                         ["supplement_event_id"], "$more")
+
     def test_controls(self):
         client = Mock()
         gate = Interaction(client, "!one:test", "@bot:test", "@admin:test", {}, "@admin:test")
@@ -365,8 +495,11 @@ class Native(unittest.TestCase):
             with self.subTest(rows=rows), self.assertRaises(RuntimeError):
                 session(*rows).rpc("session/prompt")
         stalled = session()
-        with patch.object(acp.time, "monotonic", side_effect=[0, 1801]), self.assertRaises(TimeoutError):
+        with patch.dict(os.environ, AGENTTEAMS_AGY_PROMPT_TIMEOUT_SECONDS="1800"), \
+                patch.object(acp.time, "monotonic", side_effect=[0, 1801]), self.assertRaises(TimeoutError):
             stalled.rpc("session/prompt")
+        with patch.object(acp.time, "monotonic", return_value=3601):
+            self.assertTrue(session(dict(id=1, result={"ok": True})).rpc("session/prompt")["ok"])
         stopped = session()
         stopped.cancelled = lambda: True
         with self.assertRaises(InterruptedError):

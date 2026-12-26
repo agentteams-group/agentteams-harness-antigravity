@@ -117,3 +117,27 @@ Use ask_human for a single question or an array of questions, including
 multiple selections and free text. Tool permission is separate and one-shot.
 A remote MCP session change allows one replay only for a discovered read-only
 tool with unchanged definition. An unconfirmed write requires verification.
+
+## Matrix progress and workbenches
+
+The adapter sends one editable Matrix card per native call. Chat uses the
+standard read, write, command and TeamHarness Task renderers. Permission
+requests, trace spans and recovery keep the original tool identities.
+An addressed public ACP answer streams as a bounded preview. Private
+inspections, background coordination and login markers stay out of previews.
+The final reply is authoritative. Stop and text supplements are available
+in verified two-member conversations. A directed Task change reuses the
+same native session at a tool boundary and requires a verified input row
+before retirement. A change can invalidate a pending one-shot permission.
+
+Development activity uses Core file metadata and successful sandbox output
+changes. A task directory need not be a Git checkout. The adapter does not
+invent branch names or infer changed files from script text. Use the
+standard Task files_put action to publish optional intermediate drafts and
+their version-matched locator. Slide and video workbenches follow the
+locator while the execution is active. Keep final delivery separate.
+
+The CLI manages its own request timeouts. To impose a prompt deadline,
+set AGENTTEAMS_AGY_PROMPT_TIMEOUT_SECONDS to a positive integer in the
+adapter environment. The default is unlimited. Login and approval expiry
+remain independent.

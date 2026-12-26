@@ -67,6 +67,7 @@ class Turn:
         self.in_operation = False
         self.failed = False
         self.refresh = None
+        self.redirect = False
         self.required_input = None
         self.identity, self.owner = identity, owner
         self.terminal = None
@@ -86,13 +87,19 @@ class Turn:
                                            msg["sender"], config, admin, cancelled)
 
     def permission(self, data):
-        if self.failed or self.refresh or self.terminal or not self.interaction:
+        if self.failed or self.refresh or self.terminal or self.redirect or not self.interaction:
             return None
         if self.required_input:
             from journal import evidence
             evidence(self.session, self.required_input)
             self.required_input = None
         choice = self.interaction.permission(data)
+        if self.identity and "task_id" in self.identity and len(self.controls.waiting) > self.controls.inflight:
+            # A supplemental instruction arrived before dispatch. Never reuse
+            # the previous permission for an operation after the change.
+            self.redirect = True
+            self.marker.touch()
+            return None
         if choice and any(o["kind"] == "allow_once" and o["optionId"] == choice for o in data["options"]):
             tool = data["toolCall"]
             self.allowed[tool["toolCallId"]] = tool["rawInput"]

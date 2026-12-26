@@ -39,9 +39,16 @@ def checked_path(context, value):
     info = context["context"]
     root = Path(info["taskDirectory"])
     path = Path(value)
+    # Only the Controller-declared scratch directory is a permitted hidden
+    # component. Its children still obey the ordinary path restrictions.
+    scratch = Path(info.get("outputDirectory", "")) / ".scratch"
+    base = root
+    if (str(scratch) == info.get("scratchDirectory") and scratch.is_relative_to(root)
+            and path != scratch and path.is_relative_to(scratch)):
+        base = scratch
     if (not root.is_absolute() or root.name != context["execution"] or root.parent.name != "tasks"
             or root.resolve() != root or not path.is_relative_to(root)
-            or path != path.resolve() or any(p.startswith(".") for p in path.relative_to(root).parts)):
+            or path != path.resolve() or any(p.startswith(".") for p in path.relative_to(base).parts)):
         raise ValueError("invalid path")
     return path
 

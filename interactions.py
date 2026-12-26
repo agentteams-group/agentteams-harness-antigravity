@@ -163,7 +163,7 @@ class Interaction:
                      reply_format=ANSWER, questions=questions, expires_at=int(time.time()*1000)+300000)
         def card(status):
             return {"msgtype": "m.text", "body": question if status == "pending" else status,
-                    RUN: {"version": "1", "blocks": [dict(block, status=status)]}}
+                    RUN: {"version": "1", "run_id": getattr(self, "run", request), "blocks": [dict(block, status=status)]}}
         def accept(content):
             answer = content[ANSWER]
             if (answer.get("agent_id") == self.own and answer.get("kind") == "ask_user"

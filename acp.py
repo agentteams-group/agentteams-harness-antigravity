@@ -120,7 +120,10 @@ class Session:
     def rpc(self, method, **params):
         self.seq += 1
         self.send(id=self.seq, method=method, params=params)
-        deadline = time.monotonic() + (1800 if method == "session/prompt" else 60)
+        # A healthy agent can work longer than any individual provider request.
+        # Only an explicit operator limit bounds the full prompt.
+        limit = int(os.environ.get("AGENTTEAMS_AGY_PROMPT_TIMEOUT_SECONDS", "0")) if method == "session/prompt" else 60
+        deadline = time.monotonic() + limit if limit > 0 else float("inf")
         while time.monotonic() < deadline:
             if self.cancelled():
                 if self.session:
@@ -153,7 +156,11 @@ class Session:
                       and data.get("sessionId") == self.session):
                     update = data.get("update", {})
                     if update.get("sessionUpdate") == "agent_message_chunk":
-                        self.answer.append(update.get("content", {}).get("text", ""))
+                        delta = update.get("content", {}).get("text")
+                        if isinstance(delta, str) and delta:
+                            self.answer.append(delta)
+                            if self.adapter and not self.adapter.terminal and not self.adapter.refresh:
+                                self.adapter.controls.stream(self.answer)
                 continue
             if type(msg.get("id")) is not int or msg["id"] != self.seq:
                 continue
@@ -206,7 +213,7 @@ def turn(prompt, workspace, env, session=None, cancelled=lambda: False, approval
             with tracing.turn(session, adapter, text) as finish:
                 result = rpc.rpc("session/prompt", sessionId=session, prompt=parts)
                 finish("".join(rpc.answer), result.get("usage"))
-            if adapter and (adapter.terminal or adapter.refresh):
+            if adapter and (adapter.terminal or adapter.refresh or adapter.redirect):
                 return session, "", result.get("usage")
             # agy may finish silently after a human rejection. Acknowledge the
             # existing decision card instead of replaying the original input.
@@ -215,6 +222,8 @@ def turn(prompt, workspace, env, session=None, cancelled=lambda: False, approval
                 return session, "NO_REPLY", result.get("usage")
             if result.get("stopReason") != "end_turn" or not rpc.answer:
                 raise RuntimeError("incomplete ACP turn")
+            if adapter:
+                adapter.controls.stream(rpc.answer, final=True)
             return session, "".join(rpc.answer), result.get("usage")
         finally:
             if proc.poll() is None:

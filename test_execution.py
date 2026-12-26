@@ -132,6 +132,22 @@ print('isolated')
 """)
         self.assertIn("isolated", result)
 
+    def test_declared_scratch_only(self):
+        draft = self.out / ".scratch"
+        path = draft / "current.json"
+        def write(target):
+            workspace.invoke(self.context, "write_text", {"path": str(target), "text": "draft"})
+        with self.assertRaises(ValueError):
+            write(path)
+        self.context["context"]["scratchDirectory"] = str(draft)
+        write(path)
+        self.assertEqual(workspace.invoke(self.context, "read_text", {"path": str(path)}), "draft")
+        (draft / "link").symlink_to(self.out)
+        for other in [draft / ".secret", draft / "link" / "x", self.out / ".login" / "x",
+                      draft / ".." / "x", draft / ".nested" / "x", draft]:
+            with self.subTest(other=other), self.assertRaises(ValueError):
+                write(other)
+
     def test_input_scope(self):
         self.assertEqual(workspace.schemas({}), [])
         (self.out / "dep.py").write_text("value = 42")

@@ -18,11 +18,12 @@ import tracing
 from assets import Assets, worker
 from journal import Record
 from turn import Turn, prepare, task_native
-from controls import Controls, Stopped
+from controls import Controls, Stopped, reply_fields
 from inbox import Managed, Sessions, direct
 from matrix_channel import MatrixClient, matrix_transaction_id
+from runtime_control import retired_run_delivered, retired_task_runs
 from runtime_observability import event
-from task_recovery import RecoveryConflict, enabled
+from task_recovery import RecoveryConflict, RecoveryUnavailable, enabled
 from worker_handoff import recovery_scanned
 from worker_matrix_delivery import confirm_bound
 from worker_matrix_raw import publish_raw_saved
@@ -84,6 +85,7 @@ class Bridge:
         self.lock = threading.Lock()
         self.sessions = Sessions()
         self.assignments = {}
+        self.task_runs = {}
         self.assets = Assets()
         self.next_refresh = 0
         self.managed = None
@@ -132,8 +134,19 @@ class Bridge:
         if self.login.paused():
             raise InterruptedError()
         try:
-            with Controls(client, msg, identity, owner) as controls:
-                return self.execute(key, text, env, cancelled, client, msg, identity, owner, context, controls, epoch)
+            with Controls(client, msg, identity, owner, self) as controls:
+                msg["_run_id"] = controls.run
+                if controls.task:
+                    with self.lock:
+                        self.task_runs[controls.run] = controls
+                try:
+                    answer = self.execute(key, text, env, cancelled, client, msg, identity, owner, context, controls, epoch)
+                finally:
+                    if controls.task:
+                        with self.lock:
+                            self.task_runs.pop(controls.run, None)
+                msg["_silent"] = answer == "NO_REPLY"
+                return answer
         except (acp.LoginRequired, acp.QuotaExhausted) as error:
             quota = isinstance(error, acp.QuotaExhausted)
             if self.login.pause(epoch, "quota" if quota else "login"):
@@ -178,8 +191,10 @@ class Bridge:
         record = Record(msg, identity, owner, self.managed.matrix if self.managed else None)
         if adapter.interaction:
             adapter.interaction.receipts = self
+            adapter.interaction.run = controls.run
         adapter.media = media
         adapter.controls = controls
+        controls.output = (adapter.context.get("context") or {}).get("outputDirectory")
         adapter.context["runId"] = controls.run
         adapter.record = record
         ref = record.resume(self.get(session_key))
@@ -204,16 +219,19 @@ class Bridge:
         for _ in range(8):
             ref, answer, usage = acp.turn(prompt, env["TEAMHARNESS_WORKSPACE"], env,
                                           ref, interrupted, adapter.permission, adapter)
+            if not adapter.terminal and controls.poll(force=True):
+                raise InterruptedError()
             if supplements:
                 from journal import evidence
-                evidence(ref, supplied)
-                controls.accepted(supplements)
+                controls.accepted(supplements, ref, evidence(ref, supplied))
                 supplements = 0
             if not adapter.refresh:
                 if adapter.terminal or not controls.waiting:
                     break
-                supplied = controls.inputs()
-                supplements = len(controls.waiting)
+                supplied = controls.begin_batch()
+                supplements = controls.inflight
+                adapter.redirect = False
+                adapter.allowed.clear()
                 adapter.required_input = supplied
                 prompt = record.marker + "\nSupplementary Matrix user messages:\n" + supplied
                 continue
@@ -264,11 +282,20 @@ class Bridge:
             context = dict(env, TEAMHARNESS_LEADER_REPLY=json.dumps([room, source]))
             if env["AGENTTEAMS_AGENT_ROLE"] == "manager":
                 context["AT_PRIVATE_RECIPIENT"] = msg["sender"]
-            answer = self.run(msg.get("coordination_session") or room,
+            try:
+                answer = self.run(msg.get("coordination_session") or room,
                               f"Room {room}, sender {msg['sender']}\n{msg['body']}", context, client=client, msg=msg)
+            except Stopped:
+                answer = "NO_REPLY"
+            if msg.get("_supplement"):
+                self.save("reply/" + key, json.dumps(reply_fields(msg)))
             self.save(key, answer)
         if answer != "NO_REPLY":
-            client.send_text(room, answer, source, transaction_key=key)
+            fields = self.get("reply/" + key)
+            if fields:
+                client.send_content(room, dict(json.loads(fields), msgtype="m.text", body=answer), key)
+            else:
+                client.send_text(room, answer, source, transaction_key=key, run_id=msg.get("_run_id"))
         self.save(key, "")
 
     def release_closed_turn(self, recovery, admission, identity):
@@ -295,6 +322,9 @@ class Bridge:
                     or identity["instance_id"] != snapshot["instance_id"]
                     or identity["process_id"] != recovery.process):
                 continue
+            for ending in retired_task_runs(team, task, recovery.process):
+                sent = client.send_content(ending["room_id"], ending["content"], ending["transaction"])
+                retired_run_delivered(recovery.process, ending["transaction"], sent)
             admission = (team, tid, identity["generation"])
             if (identity.get("checkpoint") or {}).get("delivery") == "pending":
                 answer = claimed["saved_result"]
@@ -306,7 +336,10 @@ class Bridge:
                     continue
                 prompt = recovery.resume_text({**task, "team_id": team, "spec": claimed["spec"]})
                 def stopped():
-                    current = recovery.current(tid, team)
+                    try:
+                        current = recovery.current(tid, team)
+                    except RecoveryUnavailable:
+                        return False  # Tool dispatch still verifies the current owner.
                     now = (current or {}).get("execution", {})
                     return any(now.get(k) != identity[k] for k in ("generation", "instance_id", "process_id"))
                 msg = self.assignments.pop((team, tid), None)
