@@ -676,6 +676,26 @@ class Native(unittest.TestCase):
         client.sync.side_effect = sync
         self.assertEqual(gate.ask("Pick", ["A", "B"])["responses"][0]["selected"], ["1"])
 
+    def test_task_redelivery_finishes_original_tool_lane(self):
+        db = sqlite3.connect(":memory:")
+        self.addCleanup(db.close)
+        b = bridge.Bridge(db, account.Login())
+        recovery = Mock(process="proc")
+        execution = dict(process_id="proc", instance_id="member", runtime="antigravity",
+                         generation=3, state="active", checkpoint=dict(delivery="pending"))
+        task = dict(task_id="id", room_id="!room:test", execution=execution, status="completed",
+                    task_plan_id="plan", submission_id="sent")
+        recovery.claim.return_value = dict(task=task, saved_result="done")
+        recovery.current.return_value = task
+        snapshot = dict(instance_id="member", tasks=[dict(team_id="team", task=task)])
+        with patch.object(bridge, "publish_raw_saved", return_value="$sent") as publish:
+            b.tasks(recovery, Mock(), "@worker:test", {}, snapshot)
+        fields = publish.call_args.kwargs["content"]
+        self.assertEqual(fields["org.agentteams.run_id"], "task:team:id:3")
+        self.assertEqual(fields["org.agentteams.run"], dict(version="1", run_id="task:team:id:3",
+                                                            blocks=[dict(type="text", text="done")]))
+        recovery.delivered.assert_called_once_with("id", "team", "$sent")
+
     def test_failed_turn_generation_and_retry_fence(self):
         from task_recovery import Recovery
         for outcome in ("verified", "unknown", "cancelled", "unavailable"):

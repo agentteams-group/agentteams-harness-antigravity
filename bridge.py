@@ -21,7 +21,7 @@ from turn import Turn, prepare, task_native
 from controls import Controls, Stopped, reply_fields
 from inbox import Managed, Sessions, direct
 from matrix_channel import MatrixClient, matrix_transaction_id
-from runtime_control import retired_run_delivered, retired_task_runs
+from runtime_control import retired_run_delivered, retired_task_runs, task_run_id
 from runtime_observability import event
 from task_recovery import RecoveryConflict, RecoveryUnavailable, enabled
 from worker_handoff import recovery_scanned
@@ -385,8 +385,15 @@ class Bridge:
                 saved = recovery.checkpoint(tid, team, checkpoint)["execution"]
                 confirm_bound(saved, identity, "antigravity", checkpoint)
 
+            # Reconstruct the original display lane even on delivery-only recovery.
+            run = task_run_id(team, tid, identity["generation"])
+            content = {"org.agentteams.progress_only": True, "org.agentteams.run_id": run}
+            current = recovery.current(tid, team)
+            if (current and current.get("task_plan_id") and current.get("submission_id")
+                    and current.get("status") in {"submitted", "completed"}):
+                content["org.agentteams.run"] = dict(version="1", run_id=run, blocks=[dict(type="text", text=answer)])
             sent = publish_raw_saved(client, task["room_id"], answer, identity["checkpoint"],
-                                     own, bind, legacy_transaction_id=matrix_transaction_id)
+                                     own, bind, content=content, legacy_transaction_id=matrix_transaction_id)
             recovery.delivered(tid, team, sent)
 
     def poll(self, path, name):
