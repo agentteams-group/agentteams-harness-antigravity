@@ -228,6 +228,136 @@ class Native(unittest.TestCase):
         with self.assertRaises(PermissionError):
             turn.claim("run_python", args["Arguments"])
 
+    def test_progress_replaces_only_its_own_event(self):
+        client = Mock()
+        client.send_content.side_effect = ["$first", "$second", "$done", "$failed", TimeoutError(), "$only"]
+        msg = dict(room_id="!one:test", event_id="$source")
+        controls = bridge.Controls(client, msg, None, None)
+        for key in ("a", "b"):
+            controls.progress("read_text", key, {}, 100)
+        controls.progress("read_text", "b", {}, 100, result="ok")
+        controls.progress("read_text", "a", {}, 100, result="error", failed=True)
+        controls.progress("task", "c", {}, 100)
+        controls.progress("task", "c", {}, 100, result="confirmed")
+        calls = [call.args[1] for call in client.send_content.call_args_list]
+        for index, original, state in [(2, "$second", "succeeded"), (3, "$first", "failed")]:
+            packet = calls[index]
+            self.assertEqual(packet["m.relates_to"], {"rel_type": "m.replace", "event_id": original})
+            edited = packet["m.new_content"]
+            self.assertEqual(edited["m.relates_to"]["m.in_reply_to"]["event_id"], "$source")
+            self.assertEqual(edited["org.agentteams.run"], packet["org.agentteams.run"])
+            self.assertEqual(edited["org.agentteams.run"]["blocks"][0]["status"], state)
+        self.assertNotIn("m.new_content", calls[-1])
+
+    def test_live_workbench_receipts(self):
+        from tempfile import TemporaryDirectory
+        client = Mock()
+        client.send_content.return_value = "$original"
+        controls = bridge.Controls(client, dict(room_id="!room", event_id="$event"), None, None)
+        def block():
+            content = client.send_content.call_args.args[1]
+            self.assertLess(len(json.dumps(content, ensure_ascii=False).encode()), 65536)
+            return content["org.agentteams.run"]["blocks"][0]
+        with TemporaryDirectory() as root:
+            controls.output = root
+            path = Path(root) / "demo.py"
+            args = dict(path=str(path), text="代码🙂\n" * 4000, password="never-export")
+            controls.progress("write_text", "w", args, 100)
+            self.assertEqual(block()["tool_name"], "write_file")
+            self.assertEqual(block()["arguments"]["path"], str(path))
+            self.assertNotIn("never-export", str(block()))
+            self.assertTrue(block()["arguments"]["truncated"])
+            self.assertEqual(block()["file_activity"]["line_count"], 4000)
+            path.write_text(args["text"])
+            controls.progress("write_text", "w", args, 100, [dict(text="ok")])
+            self.assertEqual(block()["file_activity"]["path"], "demo.py")
+            for failed in (True, False):
+                key = str(failed)
+                script = dict(script="demo.py")
+                controls.progress("run_python", key, script, 200)
+                self.assertEqual(block()["arguments"]["command"], "python -IB demo.py")
+                (Path(root) / ("clip.webm" if failed else "deck.pptx")).write_bytes(b"demo")
+                controls.progress("run_python", key, script, 200, [dict(text="完成" * 8000)], failed)
+                if failed:
+                    self.assertNotIn("file_activity", block())
+                else:
+                    self.assertEqual(block()["file_activity"]["path"], "deck.pptx")
+            controls.progress("task", "submit", {"action": "submit"}, 300, [dict(text='{"ok":true}')])
+            self.assertEqual(block()["tool_name"], "teamharness.task")
+            self.assertFalse(block()["result"]["isError"])
+
+    def test_preview_throttle_and_private_boundaries(self):
+        client = Mock()
+        client.send_content.side_effect = ["$one", "$two"]
+        msg = dict(room_id="!one", event_id="$parent", _addressed=True)
+        controls = bridge.Controls(client, msg, None, None)
+        for text in ("NO_", "NO_REPLY", "[secure_input:", "[secure_input:abc]", "PUBLIC_REPLY"):
+            controls.stream([text])
+        msg["_task_protocol_meta"] = dict(private_inspection=True)
+        controls.stream(["private"])
+        del msg["_task_protocol_meta"]
+        client.send_content.assert_not_called()
+        controls.stream(["初稿"])
+        controls.stream(["初稿", "更新"])
+        self.assertEqual(client.send_content.call_count, 1)
+        controls.stream(["初稿", "更新"], final=True)
+        edit = client.send_content.call_args.args[1]
+        self.assertEqual(edit["m.relates_to"]["event_id"], "$one")
+        self.assertEqual(edit["m.new_content"]["body"], "初稿更新")
+        self.assertTrue(edit["m.new_content"]["org.agentteams.answer_preview"])
+
+    def test_private_controls_verify_author_target_and_membership(self):
+        client, receipts = Mock(), Mock()
+        msg = dict(room_id="!one", event_id="$parent", _direct_agent="@bot:x", sender="@admin:x")
+        joined = dict(joined={"@bot:x": {}, "@admin:x": {}})
+        client.request.side_effect = [joined, dict(next_batch="p")]
+        with bridge.Controls(client, msg, None, None, receipts) as controls:
+            target = dict(action="steer", run_id=controls.run, agent_id="@bot:x")
+            content = {"msgtype": "m.text", "body": "change", "com.agentteams.control": target}
+            row = dict(type="m.room.message", content=content, sender="@admin:x", event_id="$one")
+            page = dict(chunk=[dict(row, sender="@other:x"), dict(row, room_id="!other"),
+                               dict(row, content={**content, "m.new_content": {}}),
+                               dict(row, content={**content, "com.agentteams.control": dict(target, run_id="wrong")}),
+                               row, row], end="next")
+            client.request.side_effect = [page, joined, page, dict(joined={})]
+            self.assertFalse(controls.poll())
+            self.assertEqual(len(controls.waiting), 1)
+            controls.accepted(1)
+            with self.assertRaises(PermissionError):
+                controls.poll(force=True)
+        receipts.clear_waiter.assert_called_once()
+        self.assertEqual(client.send_content.call_args.args[1]["com.agentteams.execution"]["status"], "completed")
+
+    def test_task_supplement_requires_native_receipt(self):
+        import inbox
+        member, sender = "@dev:test", "@admin:test"
+        config = dict(team=dict(name="team", admin=dict(matrixUserId=sender)), member=dict(matrixUserId=member))
+        msg = dict(room_id="!room", sender=sender, event_id="$source")
+        task = dict(task_id="exec", generation=2, team_id="team")
+        store = Mock()
+        matrix = store.managed.matrix
+        matrix.message_claim.return_value = dict(recovery="resume", identity=task)
+        controls = bridge.Controls(Mock(), msg, task, Mock(), store)
+        raw = dict(type="m.room.message", sender=sender, event_id="$more",
+                   content={"msgtype": "m.text", "body": "change", "m.mentions": {"user_ids": [member]}})
+        source = inbox.parse("!room", raw, {"!room": "team"}, member, set(), {})[2]
+        self.assertFalse(controls.offer(matrix, config, "k", dict(source, room_id="!elsewhere")))
+        self.assertFalse(controls.offer(matrix, config, "k", dict(source, sender="@other:test")))
+        for _ in range(2):
+            self.assertTrue(controls.offer(matrix, config, "k", source))
+        matrix.message_claim.assert_called_once_with("k")
+        self.assertEqual(controls.run, "task:team:exec:2")
+        self.assertEqual(json.loads(controls.begin_batch()), [dict(sender=sender, event_id="$more", body="change")])
+        matrix.native_input.return_value = {"input": {"native_commit": {"native_ref": "ref", "native_digest": "proof"}}}
+        matrix.native_current.side_effect = [False, False, True, True]
+        with self.assertRaises(bridge.RecoveryConflict):
+            controls.accepted(1, "ref", "proof")
+        matrix.message_cancel.assert_not_called()
+        controls.accepted(1, "ref", "proof")
+        matrix.message_cancel.assert_called_once_with(task)
+        self.assertEqual(bridge.reply_fields({**msg, "_run_id": controls.run})["org.agentteams.run"]
+                         ["supplement_event_id"], "$more")
+
     def test_controls(self):
         client = Mock()
         gate = Interaction(client, "!one:test", "@bot:test", "@admin:test", {}, "@admin:test")
@@ -311,13 +441,183 @@ class Native(unittest.TestCase):
             b.chat.assert_called_once()
         b.db.close()
 
+    def test_manager_delivery_after_native_commit(self):
+        import turn
+        from mcp.common import task_native
+        db = sqlite3.connect(":memory:")
+        self.addCleanup(db.close)
+        b = bridge.Bridge(db, account.Login())
+        env = dict(AGENTTEAMS_AGENT_ROLE="manager", AGENTTEAMS_CONTROLLER_URL="http://controller.invalid",
+                   TEAMHARNESS_WORKSPACE="/tmp")
+        msg = dict(room_id="!original:test", event_id="$source", sender="@admin:test", body="Which file?")
+        data = dict(eventId="delivery", taskId="task-1", roomId=msg["room_id"], reportMessageId="$report",
+                    report="Verified result", status="completed", sourceEventId="$original",
+                    artifacts=[dict(name="result.txt", taskId="exec-1", artifactId="a1", messageId="$file")])
+        def fixture(env, request):
+            if request["operation"] == "delivery_context":
+                return task_native.invoke(request, get_json=lambda _: dict(deliveries=[data]))
+            return []
+        context = dict(role="manager", sources=[])
+        with patch.object(bridge, "worker", side_effect=fixture), patch.object(turn, "worker", return_value=[]), \
+                patch.object(account, "signed_in", return_value=True), patch.object(bridge, "Record") as record, \
+                patch.object(bridge.acp, "turn", return_value=("ref", "answer", None)) as infer:
+            record.return_value.marker = "marker"
+            record.return_value.resume.side_effect = lambda ref: ref
+            record.return_value.commit.side_effect = [bridge.RecoveryConflict("unconfirmed"), None, None, None, None]
+            def ask(body):
+                b.run(msg["room_id"], body, env, client=Mock(), msg=msg, context=context)
+                return infer.call_args.args[0]
+            with self.assertRaises(bridge.RecoveryConflict):
+                ask("Which file?")
+            self.assertIn("result.txt", ask("Which file?"))
+            self.assertNotIn("result.txt", ask("Next request"))
+            record.return_value.resume.side_effect = lambda ref: None
+            self.assertIn("result.txt", ask("New session"))
+
+    def test_acp_protocol_failures(self):
+        import acp
+        import io
+        def session(*rows):
+            proc = Mock(stdin=io.BytesIO(), stdout=io.BytesIO(
+                b"".join(json.dumps(row).encode() + b"\n" for row in rows)))
+            s = acp.Session(proc, lambda: False, Mock())
+            s.session = "this"
+            return s
+
+        for error, expected in ((dict(code=-32000), acp.LoginRequired),
+                                (dict(code=429), acp.QuotaExhausted),
+                                (dict(code=-32603, message="RESOURCE_EXHAUSTED"), acp.QuotaExhausted),
+                                (dict(code=-32603, message="trace 14291"), RuntimeError)):
+            with self.subTest(error=error), self.assertRaises(expected):
+                session(dict(id=1, error=error)).rpc("session/prompt")
+        for rows in [[], [dict(id=2, result={})], [dict(id=True, result={})],
+                     [dict(id=1, result=None)], [dict(id=1, error="broken")], [[]]]:
+            with self.subTest(rows=rows), self.assertRaises(RuntimeError):
+                session(*rows).rpc("session/prompt")
+        stalled = session()
+        with patch.dict(os.environ, AGENTTEAMS_AGY_PROMPT_TIMEOUT_SECONDS="1800"), \
+                patch.object(acp.time, "monotonic", side_effect=[0, 1801]), self.assertRaises(TimeoutError):
+            stalled.rpc("session/prompt")
+        with patch.object(acp.time, "monotonic", return_value=3601):
+            self.assertTrue(session(dict(id=1, result={"ok": True})).rpc("session/prompt")["ok"])
+        stopped = session()
+        stopped.cancelled = lambda: True
+        with self.assertRaises(InterruptedError):
+            stopped.rpc("session/prompt")
+        self.assertEqual(json.loads(stopped.proc.stdin.getvalue().splitlines()[-1])["method"], "session/cancel")
+        crossed = session(dict(method="session/request_permission", id=3, params=dict(sessionId="other")),
+                          dict(method="session/update", params=dict(sessionId="other", update=dict(
+                              sessionUpdate="agent_message_chunk", content=dict(text="not ours")))),
+                          dict(id=1, result=dict(stopReason="end_turn")))
+        crossed.rpc("session/prompt")
+        crossed.approval.assert_not_called()
+        self.assertEqual(crossed.answer, [])
+
+    def test_http_session_and_receipts(self):
+        import turn
+        import task_operation
+        from types import SimpleNamespace
+        state = SimpleNamespace(epoch=0, mode="ok", calls=[])
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                method = request["method"]
+                if method == "initialize":
+                    state.epoch += 1
+                    result = dict(protocolVersion="2025-06-18")
+                elif method == "notifications/initialized":
+                    self.send_response(202)
+                    self.end_headers()
+                    return
+                elif method == "tools/list":
+                    result = dict(tools=[dict(name="lookup", inputSchema={"type": "object"},
+                                              annotations=dict(readOnlyHint=state.mode != "changed")),
+                                         dict(name="publish", inputSchema={"type": "object"})])
+                else:
+                    state.calls.append((self.headers.get("Mcp-Session-Id"), request["params"]["name"]))
+                    if state.mode in ("expired", "changed"):
+                        if state.mode == "expired":
+                            state.mode = "ok"
+                        self.send_response(404)
+                        self.end_headers()
+                        return
+                    if state.mode == "drop":
+                        return
+                    result = dict(content=[dict(type="text", text="response")], isError=state.mode == "business",
+                                  _meta=dict(error_code="MCP_NOT_DISPATCHED", confirmed=True))
+                    if state.mode == "invalid":
+                        result["isError"] = "false"
+                self.send_response(200)
+                self.send_header("Mcp-Session-Id", str(state.epoch))
+                self.end_headers()
+                self.wfile.write(json.dumps(dict(jsonrpc="2.0", id=request["id"], result=result)).encode())
+
+        with http.server.HTTPServer(("127.0.0.1", 0), Handler) as service:
+            threading.Thread(target=service.serve_forever, daemon=True).start()
+            self.addCleanup(service.shutdown)
+            url = "http://127.0.0.1:" + str(service.server_port)
+            remote_tool = remote.Remote(dict(name="sample", url=url + "/mcp-servers/sample/mcp"), url, "fixture")
+            def forward(packet):
+                params = packet["params"]
+                if params["name"] == "_native_remote_policy":
+                    policy = dict(read_only=remote_tool.read_only(params["arguments"]["args"]))
+                    return dict(result=dict(content=[dict(text=json.dumps(policy))]))
+                return dict(result=remote_tool.call(params["arguments"], None))
+
+            def execute(name, mode, message=False):
+                state.mode = mode
+                owner = Mock()
+                identity = {"event_key": "event"} if message else {"task_id": "task"}
+                subject = SimpleNamespace(identity=identity, owner=owner, registrations={}, record=Mock())
+                args = dict(tool=name, arguments={"read_only": True})
+                request = dict(params=dict(name="remote_sample", arguments=args))
+                begin = owner.message_begin_tools if message else owner.begin_tools
+                finish = owner.message_finish_tools if message else owner.finish_tools
+                begin.return_value = "op"
+                try:
+                    turn.Turn.execute(subject, request, forward, "remote_sample", "call", args)
+                except Exception:
+                    finish.assert_not_called()
+                    subject.record.checkpoint.assert_not_called()
+                    raise
+                receipt = finish.call_args.args[2]
+                calls = begin.call_args.args[1]
+                self.assertEqual(calls[0]["read_only"], name == "lookup")
+                _, cp = task_operation.begin({}, "anchor", calls)
+                task_operation.result_bytes(cp, cp["operation"]["id"], receipt)
+                subject.record.checkpoint.assert_called_once()
+                return receipt[0]
+
+            self.assertEqual(execute("lookup", "expired")["status"], "success")
+            self.assertEqual(state.calls, [("1", "lookup"), ("2", "lookup")])
+            with self.assertRaises(remote.LostSession):
+                execute("publish", "expired")
+            self.assertEqual(state.calls[2:], [("2", "publish")])
+            self.assertEqual(execute("publish", "business", True)["status"], "error")
+            self.assertNotIn("effect", execute("publish", "business"))
+            self.assertEqual(state.calls[3], ("3", "publish"))
+            self.assertEqual(execute("lookup", "business")["effect"], "none")
+            self.assertEqual(execute("lookup", "ok")["status"], "success")
+            with self.assertRaises(http.client.RemoteDisconnected):
+                execute("publish", "drop")
+            with self.assertRaises(RuntimeError):
+                execute("publish", "invalid")
+            with self.assertRaisesRegex(ValueError, "binding changed"):
+                execute("lookup", "changed")
+            self.assertEqual(len(state.calls), 10)
+            service.shutdown()
+        self.assertEqual(execute("publish", "ok")["error_code"], "MCP_NOT_DISPATCHED")
+
     def test_remote(self):
         url = "https://gateway.test"
         binding = {"name": "git", "url": url + "/mcp-servers/git/mcp"}
         session = remote.Remote(binding, url, "fixture")
         with self.assertRaises(ValueError):
             remote.Remote(dict(binding, url="https://untrusted.test/mcp-servers/git/mcp"), url, "fixture")
-        schema = dict(name="read", inputSchema={"type": "object"})
+        schema = dict(name="read", inputSchema={"type": "object"}, annotations=dict(readOnlyHint=True))
         init = [dict(protocolVersion="2025-06-18"), None, dict(tools=[schema])]
         result = dict(content=[dict(type="text", text="ok")], _meta={"confirmed": True})
         with patch.object(session, "send", side_effect=[*init, remote.LostSession(), *init, result]) as send:
@@ -327,6 +627,38 @@ class Native(unittest.TestCase):
             with self.assertRaises(TimeoutError):
                 session.call({"tool": "read"}, None)
             send.assert_called_once()
+
+    def test_question_batch_rejects_missing_repeated_and_unknown_answers(self):
+        client = Mock()
+        client.request.return_value = {"joined": {"@admin:test": {}, "@bot:test": {}}}
+        gate = Interaction(client, "!one:test", "@bot:test", "@admin:test",
+                           {"member": {"personalRoomId": "!one:test"}}, "@admin:test")
+        def sync(cursor, _):
+            if not cursor:
+                return {"next_batch": "first"}
+            card = client.send_content.call_args.args[1]["org.agentteams.run"]["blocks"][0]
+            def vote(rows):
+                answer = dict(kind="ask_user", agent_id="@bot:test", confirmation_id=card["confirmation_id"],
+                              responses=rows)
+                return dict(sender="@admin:test", event_id="$answer", type="m.room.message", content={ANSWER: answer})
+            first = dict(id="q1", selected=["1", "0"])
+            second = dict(id="q2", selected=[], custom="explain")
+            votes = [vote([first]), vote([first, first]), vote([dict(first, selected=["9"]), second]),
+                     vote([dict(first, selected=["0", "0"]), second]), vote([second, first]),
+                     vote([first, dict(second, custom="late")])]
+            return {"next_batch": "after", "rooms": {"join": {"!one:test": {"timeline": {"events": votes}}}}}
+        client.sync.side_effect = sync
+        result = gate.ask(questions=[dict(question="Which?", multi_select=True, options=["a", "b"]),
+                                     dict(question="Why?")])
+        self.assertEqual(result["responses"], [dict(id="q1", selected=["1", "0"], custom=""),
+                                               dict(id="q2", selected=[], custom="explain")])
+        self.assertEqual(client.send_content.call_args.args[1]["org.agentteams.run"]["blocks"][0]["status"],
+                         "answered")
+        for args in ({"questions": []}, {"questions": [{"question": "x"}], "question": "mixed"},
+                     {"question": "x", "options": ["y", "y"]}, {"question": "x", "multi_select": "false"}):
+            with self.assertRaises(ValueError):
+                gate.ask(**args)
+        self.assertEqual(client.send_content.call_count, 2)
 
     def test_ask(self):
         client = Mock()
@@ -343,6 +675,100 @@ class Native(unittest.TestCase):
             return {"next_batch": "end", "rooms": {"join": {"!one:test": {"timeline": {"events": [raw]}}}}}
         client.sync.side_effect = sync
         self.assertEqual(gate.ask("Pick", ["A", "B"])["responses"][0]["selected"], ["1"])
+
+    def test_task_redelivery_finishes_original_tool_lane(self):
+        db = sqlite3.connect(":memory:")
+        self.addCleanup(db.close)
+        b = bridge.Bridge(db, account.Login())
+        recovery = Mock(process="proc")
+        execution = dict(process_id="proc", instance_id="member", runtime="antigravity",
+                         generation=3, state="active", checkpoint=dict(delivery="pending"))
+        task = dict(task_id="id", room_id="!room:test", execution=execution, status="completed",
+                    task_plan_id="plan", submission_id="sent")
+        recovery.claim.return_value = dict(task=task, saved_result="done")
+        recovery.current.return_value = task
+        snapshot = dict(instance_id="member", tasks=[dict(team_id="team", task=task)])
+        with patch.object(bridge, "publish_raw_saved", return_value="$sent") as publish:
+            b.tasks(recovery, Mock(), "@worker:test", {}, snapshot)
+        fields = publish.call_args.kwargs["content"]
+        self.assertEqual(fields["org.agentteams.run_id"], "task:team:id:3")
+        self.assertEqual(fields["org.agentteams.run"], dict(version="1", run_id="task:team:id:3",
+                                                            blocks=[dict(type="text", text="done")]))
+        recovery.delivered.assert_called_once_with("id", "team", "$sent")
+
+    def test_failed_turn_generation_and_retry_fence(self):
+        from task_recovery import Recovery
+        for outcome in ("verified", "unknown", "cancelled", "unavailable"):
+            with self.subTest(outcome=outcome):
+                db = sqlite3.connect(":memory:")
+                self.addCleanup(db.close)
+                b = bridge.Bridge(db, account.Login())
+                recovery = Mock(process="proc")
+                execution = dict(process_id="proc", instance_id="member", runtime="antigravity",
+                                 generation=1, state="active", checkpoint=dict(version=2,
+                                 operation=dict(state="unknown" if outcome == "unknown" else "verified")))
+                task = dict(task_id="id", room_id="!room:test", execution=execution, status="in_progress")
+                recovery.claim.return_value = dict(task=task, spec="task")
+                recovery.current.return_value = task
+                recovery.release_failed_turn.side_effect = lambda identity: Recovery.release_failed_turn(recovery, identity)
+                snapshot = dict(instance_id="member", tasks=[dict(team_id="team", task=task)])
+                def run():
+                    b.tasks(recovery, Mock(), "@worker:test", dict(AGENTTEAMS_AGENT_ROLE="worker"), snapshot)
+                error = bridge.acp.TransportClosed if outcome != "cancelled" else bridge.Stopped
+                with patch.object(b, "run", side_effect=error) as infer, \
+                        patch.object(bridge, "worker", return_value=dict(execution="id", context={})):
+                    if outcome == "cancelled":
+                        run()
+                        recovery.release_failed_turn.assert_not_called()
+                        continue
+                    if outcome == "unavailable":
+                        recovery.checkpoint.side_effect = [OSError("offline"), None]
+                        with self.assertRaises(OSError):
+                            run()
+                    else:
+                        with self.assertRaises(error):
+                            run()
+                    run()
+                    self.assertEqual(infer.call_count, 1)
+                    if outcome == "unknown":
+                        recovery.checkpoint.assert_not_called()
+                        continue
+                    self.assertTrue(recovery.checkpoint.call_args.kwargs["release"])
+                    self.assertEqual(recovery.checkpoint.call_args.kwargs["expected_identity"]["generation"], 1)
+                    count = recovery.checkpoint.call_count
+                    execution["generation"] += 1
+                    with self.assertRaises(error):
+                        run()
+                    run()
+                    self.assertEqual(infer.call_count, 2)
+                    self.assertEqual(recovery.checkpoint.call_count, count)
+
+    def test_old_waiter_is_retired_by_the_same_member(self):
+        db = sqlite3.connect(":memory:")
+        self.addCleanup(db.close)
+        first = bridge.Bridge(db, account.Login())
+        client = Mock()
+        gate = Interaction(client, "!one:test", "@bot:test", "@admin:test", {}, "@admin:test")
+        gate.receipts = first
+        client.sync.side_effect = [{"next_batch": "before"}, RuntimeError("transport lost")]
+        client.send_content.side_effect = ["$pending", OSError("offline")]
+        with self.assertRaises(OSError):
+            gate.ask(question="Pick")
+        pending = client.send_content.call_args_list[0].args[1]["org.agentteams.run"]["blocks"][0]
+        self.assertEqual(pending["status"], "pending")
+        restored = bridge.Bridge(db, account.Login())
+        sink = Mock()
+        restored.retire_waiters(sink, "@other:test")
+        sink.send_content.assert_not_called()
+        restored.retire_waiters(sink, "@bot:test")
+        restored.retire_waiters(sink, "@bot:test")
+        sink.send_content.assert_called_once()
+        room, content, txn = sink.send_content.call_args.args
+        self.assertEqual(room, "!one:test")
+        self.assertEqual(content["org.agentteams.run"]["blocks"][0], dict(pending, status="cancelled"))
+        self.assertEqual(txn, "agy/" + pending["confirmation_id"] + "/cancelled")
+        bridge.Bridge(db, account.Login()).retire_waiters(sink, "@bot:test")
+        sink.send_content.assert_called_once()
 
     def test_managed_recovery_delivery(self):
         import inbox
@@ -519,6 +945,27 @@ class Native(unittest.TestCase):
                               if "org.agentteams.run" in call.args[1]]
                     self.assertEqual([b["status"] for b in blocks], ["running", "succeeded"])
                 self.assertEqual(httpd.confirmed, 3)
+                # A rejected call can close the CLI turn with no assistant text.
+                # The Matrix decision is already visible. Never replay this input.
+                httpd.asked = False
+                def reject(cursor, timeout):
+                    batch = self.approver(client)(cursor, timeout)
+                    if cursor:
+                        batch["rooms"]["join"]["!one:test"]["timeline"]["events"][-1]["content"][ANSWER]["answer"] = "rejected"
+                    return batch
+                client.reset_mock()
+                client.sync.side_effect = reject
+                b = bridge.Bridge(sqlite3.connect(":memory:"), account.Login())
+                msg = dict(room_id="!one:test", event_id="$rejected", sender="@admin:test", body="hello")
+                b.chat(client, msg, env)
+                b.chat(client, msg, env)
+                self.assertEqual([call.args[1][APPROVAL]["status"] for call in client.send_content.call_args_list
+                                  if APPROVAL in call.args[1]], ["pending", "rejected"])
+                self.assertFalse(any("org.agentteams.run" in call.args[1] for call in client.send_content.call_args_list))
+                self.assertEqual(httpd.confirmed, 3)
+                b.db.close()
+                client.sync.side_effect = sync
+                client.reset_mock()
                 httpd.asked, httpd.task, httpd.after_terminal = False, True, 0
                 # Substitute only the Controller command in this disposable test.
                 # Verify trusted binding through the real public Task protocol.

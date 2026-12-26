@@ -35,6 +35,67 @@ class Execution(unittest.TestCase):
                     isolated_python.main()
                 execute.assert_not_called()
 
+    def test_prepared_task_handoff(self):
+        import hashlib
+        batch = self.out.parent / "inputs" / "prepare-1234"
+        source = batch / "upstream" / "library.py"
+        source.parent.mkdir(parents=True)
+        source.write_text("VALUE = 42")
+        source.chmod(0o444)
+        alias = batch / "input-1-1"
+        os.link(source, alias)
+        short = "../inputs/prepare-1234/input-1-1"
+        item = dict(name=source.name, localPath=str(source), shortPath=short, size=source.stat().st_size,
+                    sha256=hashlib.sha256(source.read_bytes()).hexdigest())
+        upstream = dict(readOnly=True, files=[item])
+        self.context["context"]["inputs"] = [upstream]
+        def read(path):
+            return workspace.invoke(self.context, "read_text", {"path": str(path)})
+        for path in (short, alias, source, self.out / short):
+            self.assertEqual(read(path), "VALUE = 42")
+        self.assertIn("42", self.execute("import library; print(library.VALUE)", inputs=[short]))
+        with self.assertRaises(ValueError):
+            workspace.invoke(self.context, "write_text", {"path": str(source), "text": "change"})
+        alias.unlink()
+        alias.symlink_to(source)
+        with self.assertRaises(ValueError):
+            read(short)
+        alias.unlink()
+        alias.write_text("VALUE = 42")
+        with self.assertRaises(ValueError):
+            read(short)
+        source.chmod(0o644)
+        source.write_text("VALUE = 43")
+        source.chmod(0o444)
+        with self.assertRaises(ValueError):
+            read(source)
+        self.context["context"]["inputs"] = []
+        with self.assertRaises(ValueError):
+            read(source)
+        os.link(source, self.out / "unlisted")
+        with self.assertRaises(ValueError):
+            read(self.out / "unlisted")
+
+    def test_recovery_preserves_outputs_until_inspected(self):
+        existing = self.out / "report.txt"
+        existing.write_text("completed")
+        (self.out / "symlink").symlink_to(existing)
+        self.context["resuming"] = True
+        self.assertEqual(list(workspace.output_index(self.context)), ["report.txt"])
+        def correct():
+            workspace.invoke(self.context, "write_text", dict(path=str(existing), text="correction"))
+        with self.assertRaisesRegex(ValueError, "Inspect"):
+            correct()
+        with self.assertRaisesRegex(ValueError, "Inspect"):
+            self.execute('open("report.txt","w").write("overwrite")', output="report.txt")
+        self.assertEqual(workspace.invoke(self.context, "read_text", dict(path=str(existing))), "completed")
+        existing.write_text("another revision")
+        with self.assertRaisesRegex(ValueError, "Inspect"):
+            correct()
+        workspace.invoke(self.context, "read_text", dict(path=str(existing)))
+        correct()
+        self.assertEqual(existing.read_text(), "correction")
+
     def test_direct_delivery(self):
         result = self.execute("""from pptx import Presentation
 p = Presentation()
@@ -70,6 +131,22 @@ for attempt in [
 print('isolated')
 """)
         self.assertIn("isolated", result)
+
+    def test_declared_scratch_only(self):
+        draft = self.out / ".scratch"
+        path = draft / "current.json"
+        def write(target):
+            workspace.invoke(self.context, "write_text", {"path": str(target), "text": "draft"})
+        with self.assertRaises(ValueError):
+            write(path)
+        self.context["context"]["scratchDirectory"] = str(draft)
+        write(path)
+        self.assertEqual(workspace.invoke(self.context, "read_text", {"path": str(path)}), "draft")
+        (draft / "link").symlink_to(self.out)
+        for other in [draft / ".secret", draft / "link" / "x", self.out / ".login" / "x",
+                      draft / ".." / "x", draft / ".nested" / "x", draft]:
+            with self.subTest(other=other), self.assertRaises(ValueError):
+                write(other)
 
     def test_input_scope(self):
         self.assertEqual(workspace.schemas({}), [])

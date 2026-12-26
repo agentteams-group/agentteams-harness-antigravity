@@ -59,7 +59,9 @@ def main():
     initial = json.loads(sys.stdin.readline())
     remotes = remote.assigned(initial.pop("bindings", {}))
     if sys.argv[1:] == ["--prepare"]:
-        if initial.get("operation") == "catalog":
+        if initial.get("operation") == "output_index":
+            print(json.dumps(workspace.output_index(initial["context"])))
+        elif initial.get("operation") == "catalog":
             context = initial["context"]
             print(json.dumps(catalog(server.list_tools, context, remotes)))
         else:
@@ -75,6 +77,10 @@ def main():
 
     names = {tool["name"] for tool in schemas()}
     def invoke(name, arguments=None, **kwargs):
+        if name == "_native_remote_policy" and arguments["binding"] in names:
+            binding = remotes[arguments["binding"]]
+            policy = dict(read_only=binding.read_only(arguments["args"]))
+            return dict(content=[dict(type="text", text=json.dumps(policy))])
         if name not in names:
             raise ValueError("tool outside this phase")
         if name in remotes:
@@ -84,7 +90,7 @@ def main():
                 text = workspace.invoke(context, name, arguments)
                 return dict(content=[dict(type="text", text=text)])
             except (ValueError, KeyError, TypeError, OSError) as exc:
-                return dict(isError=True, content=[dict(type="text", text=str(exc) if name == "run_python" and type(exc) is ValueError else "Check task path and size.")],
+                return dict(isError=True, content=[dict(type="text", text=str(exc) if type(exc) is ValueError and (name == "run_python" or str(exc).startswith("Inspect the recovered output")) else "Check task path and size.")],
                             _meta=dict(confirmed=True))
         if name != "task":
             return base_call(name, arguments, **kwargs)
@@ -118,9 +124,14 @@ def catalog(base_tools, context, remotes):
         tools.append(dict(name=name, description="Use {} to list assigned tools, then supply tool and arguments.",
                           inputSchema=dict(type="object", additionalProperties=False,
                                            properties=dict(tool=dict(type="string"), arguments=dict(type="object")))))
-    tools.append({"name": "ask_human", "description": "Ask a human a question. Never request credentials.",
-                  "inputSchema": {"type": "object", "required": ["question"], "properties": {
-                      "question": {"type": "string"}, "options": {"type": "array", "items": {"type": "string"}}}}})
+    fields = {"question": {"type": "string"}, "multi_select": {"type": "boolean"},
+              "options": {"type": "array", "items": {"type": "string"}}}
+    item = dict(type="object", required=["question"], additionalProperties=False, properties=fields)
+    tools.append(dict(name="ask_human", description=(
+        "Ask one question with question, options and multi_select, or use questions for up to eight "
+        "questions in one card. Omit options for free text. Never request credentials."),
+        inputSchema=dict(type="object", additionalProperties=False,
+                         properties={**fields, "questions": dict(type="array", items=item)})))
     return tools
 
 

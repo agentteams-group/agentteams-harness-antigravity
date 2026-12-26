@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import queue
+import re
 import signal
 import socket
 import subprocess
@@ -13,6 +14,14 @@ import time
 
 import account
 import tracing
+
+
+class TransportClosed(RuntimeError):
+    """The native process lost its stream before returning a result."""
+
+
+class PromptTimeout(TimeoutError):
+    pass
 
 
 class LoginRequired(Exception):
@@ -87,13 +96,20 @@ class Session:
         self.events = queue.Queue(maxsize=256)
         self.seq = 0
         self.answer = []
+        self.rejected = False
         self.session = None
         threading.Thread(target=self.read, daemon=True).start()
 
     def read(self):
         try:
             for line in self.proc.stdout:
-                self.events.put(json.loads(line))
+                packet = json.loads(line)
+                if not isinstance(packet, dict):
+                    break
+                self.events.put(packet)
+        except (UnicodeError, ValueError):
+            # Report a closed stream without logging any raw provider input.
+            pass
         finally:
             self.events.put(None)
 
@@ -104,7 +120,10 @@ class Session:
     def rpc(self, method, **params):
         self.seq += 1
         self.send(id=self.seq, method=method, params=params)
-        deadline = time.monotonic() + (1800 if method == "session/prompt" else 60)
+        # A healthy agent can work longer than any individual provider request.
+        # Only an explicit operator limit bounds the full prompt.
+        limit = int(os.environ.get("AGENTTEAMS_AGY_PROMPT_TIMEOUT_SECONDS", "0")) if method == "session/prompt" else 60
+        deadline = time.monotonic() + limit if limit > 0 else float("inf")
         while time.monotonic() < deadline:
             if self.cancelled():
                 if self.session:
@@ -115,7 +134,7 @@ class Session:
             except queue.Empty:
                 continue
             if msg is None:
-                raise RuntimeError("ACP disconnected")
+                raise TransportClosed("ACP disconnected")
             data = msg.get("params", {})
             if "method" in msg:
                 if "id" in msg:
@@ -125,6 +144,9 @@ class Session:
                             before = time.monotonic()
                             option = self.approval(data)
                             deadline += time.monotonic() - before
+                            self.rejected = bool(option) and any(
+                                item.get("kind") == "reject_once" and item.get("optionId") == option
+                                for item in data.get("options", []))
                             if option:
                                 choice = {"outcome": "selected", "optionId": option}
                         self.send(id=msg["id"], result={"outcome": choice})
@@ -134,19 +156,28 @@ class Session:
                       and data.get("sessionId") == self.session):
                     update = data.get("update", {})
                     if update.get("sessionUpdate") == "agent_message_chunk":
-                        self.answer.append(update.get("content", {}).get("text", ""))
+                        delta = update.get("content", {}).get("text")
+                        if isinstance(delta, str) and delta:
+                            self.answer.append(delta)
+                            if self.adapter and not self.adapter.terminal and not self.adapter.refresh:
+                                self.adapter.controls.stream(self.answer)
                 continue
-            if msg.get("id") != self.seq:
+            if type(msg.get("id")) is not int or msg["id"] != self.seq:
                 continue
             if "error" in msg:
                 error = msg["error"]
+                if not isinstance(error, dict):
+                    raise RuntimeError("invalid ACP error")
                 if error.get("code") == -32000:
                     raise LoginRequired()
-                if any(x in str(error).lower() for x in ("quota", "resource_exhausted", "429")):
+                if (error.get("code") == 429 or
+                        re.search(r"\b(quota|resource_exhausted|429)\b", str(error.get("message", "")), re.I)):
                     raise QuotaExhausted()
                 raise RuntimeError("ACP request failed")
+            if not isinstance(msg.get("result"), dict):
+                raise RuntimeError("invalid ACP result")
             return msg["result"]
-        raise TimeoutError("ACP timeout")
+        raise PromptTimeout("ACP timeout")
 
 
 def turn(prompt, workspace, env, session=None, cancelled=lambda: False, approval=lambda _: None, adapter=None):
@@ -182,10 +213,17 @@ def turn(prompt, workspace, env, session=None, cancelled=lambda: False, approval
             with tracing.turn(session, adapter, text) as finish:
                 result = rpc.rpc("session/prompt", sessionId=session, prompt=parts)
                 finish("".join(rpc.answer), result.get("usage"))
-            if adapter and (adapter.terminal or adapter.refresh):
+            if adapter and (adapter.terminal or adapter.refresh or adapter.redirect):
                 return session, "", result.get("usage")
+            # agy may finish silently after a human rejection. Acknowledge the
+            # existing decision card instead of replaying the original input.
+            if (rpc.rejected and not "".join(rpc.answer).strip() and not cancelled()
+                    and result.get("stopReason") in {"end_turn", "cancelled"}):
+                return session, "NO_REPLY", result.get("usage")
             if result.get("stopReason") != "end_turn" or not rpc.answer:
                 raise RuntimeError("incomplete ACP turn")
+            if adapter:
+                adapter.controls.stream(rpc.answer, final=True)
             return session, "".join(rpc.answer), result.get("usage")
         finally:
             if proc.poll() is None:
