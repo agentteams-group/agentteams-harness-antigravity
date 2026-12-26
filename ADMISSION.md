@@ -69,3 +69,27 @@ That follow-up is not proof of in-plan rework (FLOW-15).
   member identity and stopped tool children before container name reuse.
   Auth expiry and provider quota exhaustion were injected, not induced on
   a real account. No throughput ceiling or full admission is claimed.
+
+## Interoperability regression checks
+
+- FLOW-15 was exercised on a live two-Worker task. The original submission
+  remained accessible and a new execution under the same main task corrected
+  the large-integer boundary cases. Downloaded code passed independent checks.
+- FLOW-18, 21–23 used a live Matrix multi-question card and a second room
+  during the same wait. Missing answers and a different room were ignored.
+  Two selections plus free text reached the waiting conversation. A separate
+  rejection did not dispatch a tool. The earlier build retried the input
+  after a silent CLI exit, so test_real_acp now covers that case.
+- FLOW-25 exposed a compatibility bug during the first CSV trial. Core creates
+  a second hard link for an immutable input. test_prepared_task_handoff covers
+  both path forms, replacement, hash mismatch and unlisted links. The reader
+  also verified both names on the three files staged by the deployed CLI.
+  The original run used a fallback read and is not counted as a clean rerun.
+- test_http_session_and_receipts uses a real local HTTP service, a fixture
+  dispatch boundary and Core's operation evidence functions. It checks session
+  replacement, a changed read policy, lost writes, definite business errors,
+  malformed replies and connection refusal. This does not certify a live
+  gateway, upstream persistence or the full Controller recovery path.
+- test_acp_protocol_failures injects ACP frames for disconnects, malformed
+  replies, concurrent session IDs, authorization, quota, deadline and cancel.
+  These do not require exhausting a subscription.

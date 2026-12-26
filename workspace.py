@@ -1,4 +1,5 @@
 """File tools for the assigned task. No shell, dotfiles or shared home access."""
+import hashlib
 import os
 from pathlib import Path
 import re
@@ -21,10 +22,13 @@ def schemas(context):
 
     tools.append(dict(name="run_python", description=(
         "Run a Python script saved with write_text under outputDirectory in an offline sandbox. "
-        "Use basenames only. inputs lists other files to copy from outputDirectory, e.g. modules for tests. "
+        "Use basenames for script and output. inputs accepts outputDirectory basenames or exact upstream "
+        "shortPath/localPath entries, copied under their original filenames. "
         "Optional output is one file the script writes in its cwd, e.g. slides.pptx with python-pptx. "
         "Only that file is returned to outputDirectory on success. Submit it using task submit files. "
-        "No shell, network, subprocesses or other writable paths. 10 CPU seconds, 16 MiB output."),
+        "No shell, network, subprocesses, tempfile, mkdir or other writable paths. "
+        "For file-based tests, import the module directly and mock file I/O in memory. "
+        "10 CPU seconds, 16 MiB output."),
         inputSchema=dict(type="object", required=["script"], additionalProperties=False, properties={
             "script": {"type": "string"}, "inputs": {"type": "array", "items": {"type": "string"}},
             "output": {"type": "string"}})))
@@ -42,19 +46,53 @@ def checked_path(context, value):
     return path
 
 
+def prepared_input(context, value):
+    """Resolve only this agt task begin manifest, never a stale preparation."""
+    info = context["context"]
+    root = Path(info["taskDirectory"])
+    for upstream in info.get("inputs") or []:
+        if upstream.get("readOnly") is not True:
+            continue
+        for item in upstream.get("files") or []:
+            local = Path(item.get("localPath") or ".")
+            if not local.is_relative_to(root / "inputs"):
+                continue
+            parts = local.relative_to(root / "inputs").parts
+            if len(parts) < 2 or not re.fullmatch(r"prepare-[0-9]+", parts[0]):
+                continue
+            short = item.get("shortPath") or ""
+            if short and re.fullmatch(r"\.\./inputs/prepare-[0-9]+/input-[0-9]+-[0-9]+", short):
+                alias = root / short[3:]
+                if alias.parent.name != parts[0]:
+                    continue
+                if value in (short, str(alias), str(Path(info["outputDirectory"]) / short)):
+                    if alias.is_symlink() or not alias.samefile(local):
+                        raise ValueError("input alias changed")
+                    return checked_path(context, local), item
+            if value == str(local):
+                return checked_path(context, local), item
+    return checked_path(context, value), None
+
+
 def invoke(context, name, args):
     if name == "run_python":
         return run_python(context, args)
-    path = checked_path(context, args["path"])
     if name == "read_text":
+        path, item = prepared_input(context, args["path"])
+        if path.is_relative_to(Path(context["context"]["taskDirectory"]) / "inputs") and not item:
+            raise ValueError("unlisted input")
         with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
             info = os.fstat(stream.fileno())
-            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            if not stat.S_ISREG(info.st_mode) or (info.st_nlink != 1 and not item):
                 raise ValueError("unsafe file")
             body = stream.read(LIMIT + 1)
             if len(body) > LIMIT:
                 raise ValueError("file too large")
+            if item and (info.st_mode & 0o222 or len(body) != item.get("size")
+                         or hashlib.sha256(body).hexdigest() != item.get("sha256")):
+                raise ValueError("prepared input changed")
             return body.decode()
+    path = checked_path(context, args["path"])
     data = args["text"].encode()
     info = context["context"]
     if (name != "write_text" or len(data) > LIMIT
@@ -81,7 +119,19 @@ def run_python(context, args):
     script, other, output = args["script"], args.get("inputs", []), args.get("output", "")
     if not isinstance(other, list) or len(other) > 12 or not isinstance(output, str):
         raise ValueError("invalid inputs")
-    files = [script, *other]
+    files = [script]
+    prepared = {}
+    for value in other:
+        if not isinstance(value, str):
+            raise ValueError("invalid input")
+        if "/" not in value:
+            files.append(value)
+            continue
+        source, item = prepared_input(context, value)
+        if not item or source.name != item.get("name"):
+            raise ValueError("invalid prepared input")
+        files.append(source.name)
+        prepared[source.name] = str(source)
     names = files + ([output] if output else [])
     if (not all(isinstance(n, str) and re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,126}", n) for n in names)
             or len(set(names)) != len(names) or not script.endswith(".py")):
@@ -89,7 +139,7 @@ def run_python(context, args):
     directory = checked_path(context, context["context"]["outputDirectory"])
     with tempfile.TemporaryDirectory(dir="/tmp") as tmp, tempfile.TemporaryFile() as log:
         for name in files:
-            text = invoke(context, "read_text", {"path": str(directory / name)})
+            text = invoke(context, "read_text", {"path": prepared.get(name, str(directory / name))})
             (Path(tmp) / name).write_text(text, encoding="utf-8")
         if output:
             target = checked_path(context, directory / output)

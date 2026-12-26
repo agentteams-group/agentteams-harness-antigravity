@@ -28,6 +28,7 @@ def question_answers(answer, questions):
         if (not isinstance(values, list) or not isinstance(custom, str)
                 or any(not isinstance(v, str) for v in values)
                 or len(set(values)) != len(values)
+                or len(custom) > 4096
                 or (not q.get("multi_select") and len(values) > 1)
                 or not set(values).issubset({o["id"] for o in q.get("options", [])})
                 or (not values and not custom.strip())):
@@ -126,14 +127,32 @@ class Interaction:
                 return ("approved", choices["allow_once"]) if result[2] else ("rejected", choices.get("reject_once"))
         return self.wait(request, card, accept)
 
-    def ask(self, question, options):
-        if (not isinstance(question, str) or not question.strip() or len(question) > 4096
-                or not isinstance(options, list) or len(options) > 12
-                or any(not isinstance(x, str) or not x.strip() or len(x) > 256 for x in options)):
-            raise ValueError("invalid question")
+    def ask(self, question=None, options=None, *, multi_select=False, questions=None):
+        if questions is None:
+            questions = [dict(question=question, options=[] if options is None else options,
+                              multi_select=multi_select)]
+        elif question is not None or options is not None or multi_select is not False:
+            raise ValueError("mixed question formats")
+        if not isinstance(questions, list) or not 1 <= len(questions) <= 8:
+            raise ValueError("invalid question count")
+        rows = []
+        for index, item in enumerate(questions):
+            if not isinstance(item, dict) or set(item) - {"question", "options", "multi_select"}:
+                raise ValueError("invalid question fields")
+            text, labels, multi = item.get("question"), item.get("options", []), item.get("multi_select", False)
+            if (not isinstance(text, str) or not text.strip() or len(text) > 4096
+                    or not isinstance(multi, bool) or not isinstance(labels, list) or len(labels) > 12
+                    or any(not isinstance(x, str) or not x.strip() or len(x) > 256 for x in labels)
+                    or len(set(labels)) != len(labels)):
+                raise ValueError("invalid question")
+            rows.append(dict(id="q" if len(questions) == 1 else f"q{index + 1}", question=text,
+                             multi_select=multi, options=[dict(id=str(i), label=label)
+                                                          for i, label in enumerate(labels)]))
+        questions = rows
+        question = "\n".join(q["question"] for q in questions)
+        if len(json.dumps(questions, ensure_ascii=False).encode()) > 24000:
+            raise ValueError("questions too large")
         request = uuid.uuid4().hex
-        questions = [dict(id="q", question=question, multi_select=False,
-                          options=[dict(id=str(i), label=label) for i, label in enumerate(options)])]
         block = dict(type="confirmation", tool_name="ask_human", confirmation_id=request,
                      reply_format=ANSWER, questions=questions, expires_at=int(time.time()*1000)+300000)
         def card(status):

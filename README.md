@@ -106,3 +106,14 @@ Run the execution suite independently of the login tests.
 docker run --rm -i --network none --cap-drop ALL --security-opt no-new-privileges \
   --user 10302:10302 --entrypoint /opt/venv/bin/python agentteams/antigravity:dev - -v < test_execution.py
 ```
+
+Prepared read-only task inputs can be supplied to read_text or in the
+run_python inputs list by their exact localPath or shortPath. The adapter
+checks the current preparation, file size and SHA-256 before reading.
+In the sandbox use the original basename. Test scripts can use in-memory
+streams and unittest.mock where temporary directory creation is unavailable.
+
+Use ask_human for a single question or an array of questions, including
+multiple selections and free text. Tool permission is separate and one-shot.
+A remote MCP session change allows one replay only for a discovered read-only
+tool with unchanged definition. An unconfirmed write requires verification.

@@ -131,11 +131,17 @@ class Turn:
             return forward(request)
         params = request["params"]
         name, args = params["name"], params.get("arguments") or {}
+        if name == "_native_remote_policy":
+            raise PermissionError("private MCP method")
         key = self.claim(name, args)
         if self.terminal or self.cancelled():
             raise InterruptedError()
         if name == "ask_human":
-            result = self.interaction.ask(args["question"], args.get("options", []))
+            try:
+                result = self.interaction.ask(**args)
+            except (ValueError, TypeError):
+                return dict(id=request["id"], jsonrpc="2.0", result=dict(isError=True,
+                            content=[dict(type="text", text="Check question format and option labels.")]))
             return dict(id=request["id"], jsonrpc="2.0", result=dict(isError=result is None,
                         content=[dict(type="text", text=json.dumps(result, ensure_ascii=False))]))
         started = int(time.time()*1000)
@@ -166,7 +172,16 @@ class Turn:
                 self.owner.tools_current(self.identity)
         if self.identity and not delegated:
             begin = self.owner.message_begin_tools if message else self.owner.begin_tools
-            operation = begin(self.identity, [dict(id=key, name=name, arguments=args)])
+            # Discovery and dispatch share a serialized private tool process.
+            read_only = name == "read_text"
+            if name.startswith("remote_"):
+                policy = forward(dict(jsonrpc="2.0", id="policy-" + key, method="tools/call",
+                                      params=dict(name="_native_remote_policy", arguments=dict(binding=name, args=args))))
+                read_only = json.loads(policy["result"]["content"][0]["text"]).get("read_only") is True
+            call = dict(id=key, name=name, arguments=args, read_only=read_only)
+            if name.startswith("remote_"):
+                call["pre_effect_error_codes"] = ["MCP_NOT_DISPATCHED"]
+            operation = begin(self.identity, [call])
             if message:
                 self.owner.message_pending_tools(self.identity, operation)
             else:
@@ -177,8 +192,13 @@ class Turn:
             finish = self.owner.message_finish_tools if message else self.owner.finish_tools
             if result.get("isError") and not result.get("_meta", {}).get("confirmed"):
                 raise RuntimeError("unknown tool effect")
-            finish(self.identity, operation, [dict(id=key, content=result["content"],
-                   status="error" if result.get("isError") else "success")])
+            receipt = dict(id=key, content=result["content"], status="error" if result.get("isError") else "success")
+            if read_only and result.get("isError"):
+                receipt["effect"] = "none"
+            if (name.startswith("remote_") and result.get("isError")
+                    and result.get("_meta", {}).get("error_code") == "MCP_NOT_DISPATCHED"):
+                receipt.update(effect="none", error_code="MCP_NOT_DISPATCHED")
+            finish(self.identity, operation, [receipt])
             self.record.checkpoint()
         event("antigravity.tool", tool=name, failed=bool(result.get("isError")))
         if delegated:

@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import queue
+import re
 import signal
 import socket
 import subprocess
@@ -87,13 +88,20 @@ class Session:
         self.events = queue.Queue(maxsize=256)
         self.seq = 0
         self.answer = []
+        self.rejected = False
         self.session = None
         threading.Thread(target=self.read, daemon=True).start()
 
     def read(self):
         try:
             for line in self.proc.stdout:
-                self.events.put(json.loads(line))
+                packet = json.loads(line)
+                if not isinstance(packet, dict):
+                    break
+                self.events.put(packet)
+        except (UnicodeError, ValueError):
+            # Report a closed stream without logging any raw provider input.
+            pass
         finally:
             self.events.put(None)
 
@@ -125,6 +133,9 @@ class Session:
                             before = time.monotonic()
                             option = self.approval(data)
                             deadline += time.monotonic() - before
+                            self.rejected = bool(option) and any(
+                                item.get("kind") == "reject_once" and item.get("optionId") == option
+                                for item in data.get("options", []))
                             if option:
                                 choice = {"outcome": "selected", "optionId": option}
                         self.send(id=msg["id"], result={"outcome": choice})
@@ -136,15 +147,20 @@ class Session:
                     if update.get("sessionUpdate") == "agent_message_chunk":
                         self.answer.append(update.get("content", {}).get("text", ""))
                 continue
-            if msg.get("id") != self.seq:
+            if type(msg.get("id")) is not int or msg["id"] != self.seq:
                 continue
             if "error" in msg:
                 error = msg["error"]
+                if not isinstance(error, dict):
+                    raise RuntimeError("invalid ACP error")
                 if error.get("code") == -32000:
                     raise LoginRequired()
-                if any(x in str(error).lower() for x in ("quota", "resource_exhausted", "429")):
+                if (error.get("code") == 429 or
+                        re.search(r"\b(quota|resource_exhausted|429)\b", str(error.get("message", "")), re.I)):
                     raise QuotaExhausted()
                 raise RuntimeError("ACP request failed")
+            if not isinstance(msg.get("result"), dict):
+                raise RuntimeError("invalid ACP result")
             return msg["result"]
         raise TimeoutError("ACP timeout")
 
@@ -184,6 +200,11 @@ def turn(prompt, workspace, env, session=None, cancelled=lambda: False, approval
                 finish("".join(rpc.answer), result.get("usage"))
             if adapter and (adapter.terminal or adapter.refresh):
                 return session, "", result.get("usage")
+            # agy may finish silently after a human rejection. Acknowledge the
+            # existing decision card instead of replaying the original input.
+            if (rpc.rejected and not "".join(rpc.answer).strip() and not cancelled()
+                    and result.get("stopReason") in {"end_turn", "cancelled"}):
+                return session, "NO_REPLY", result.get("usage")
             if result.get("stopReason") != "end_turn" or not rpc.answer:
                 raise RuntimeError("incomplete ACP turn")
             return session, "".join(rpc.answer), result.get("usage")

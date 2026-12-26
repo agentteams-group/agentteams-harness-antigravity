@@ -35,6 +35,47 @@ class Execution(unittest.TestCase):
                     isolated_python.main()
                 execute.assert_not_called()
 
+    def test_prepared_task_handoff(self):
+        import hashlib
+        batch = self.out.parent / "inputs" / "prepare-1234"
+        source = batch / "upstream" / "library.py"
+        source.parent.mkdir(parents=True)
+        source.write_text("VALUE = 42")
+        source.chmod(0o444)
+        alias = batch / "input-1-1"
+        os.link(source, alias)
+        short = "../inputs/prepare-1234/input-1-1"
+        item = dict(name=source.name, localPath=str(source), shortPath=short, size=source.stat().st_size,
+                    sha256=hashlib.sha256(source.read_bytes()).hexdigest())
+        upstream = dict(readOnly=True, files=[item])
+        self.context["context"]["inputs"] = [upstream]
+        def read(path):
+            return workspace.invoke(self.context, "read_text", {"path": str(path)})
+        for path in (short, alias, source, self.out / short):
+            self.assertEqual(read(path), "VALUE = 42")
+        self.assertIn("42", self.execute("import library; print(library.VALUE)", inputs=[short]))
+        with self.assertRaises(ValueError):
+            workspace.invoke(self.context, "write_text", {"path": str(source), "text": "change"})
+        alias.unlink()
+        alias.symlink_to(source)
+        with self.assertRaises(ValueError):
+            read(short)
+        alias.unlink()
+        alias.write_text("VALUE = 42")
+        with self.assertRaises(ValueError):
+            read(short)
+        source.chmod(0o644)
+        source.write_text("VALUE = 43")
+        source.chmod(0o444)
+        with self.assertRaises(ValueError):
+            read(source)
+        self.context["context"]["inputs"] = []
+        with self.assertRaises(ValueError):
+            read(source)
+        os.link(source, self.out / "unlisted")
+        with self.assertRaises(ValueError):
+            read(self.out / "unlisted")
+
     def test_direct_delivery(self):
         result = self.execute("""from pptx import Presentation
 p = Presentation()
