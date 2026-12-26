@@ -147,6 +147,11 @@ class Bridge:
                             self.task_runs.pop(controls.run, None)
                 msg["_silent"] = answer == "NO_REPLY"
                 return answer
+        except acp.SelectionUnavailable:
+            if not (msg.get("_task_protocol_meta") or {}).get("private_inspection"):
+                client.send_text(msg["room_id"], "Antigravity 模型或思考强度不可用，请修改该成员配置或恢复跟随账号。",
+                                 transaction_key="selection/" + msg["event_id"], progress_only=True)
+            raise InterruptedError() from None
         except (acp.LoginRequired, acp.QuotaExhausted) as error:
             quota = isinstance(error, acp.QuotaExhausted)
             if self.login.pause(epoch, "quota" if quota else "login"):
@@ -280,7 +285,8 @@ class Bridge:
             # a previously interrupted tool call after a process failure.
             self.save(key, "Interrupted. Please review task state before retrying.")
             context = dict(env, TEAMHARNESS_LEADER_REPLY=json.dumps([room, source]))
-            if env["AGENTTEAMS_AGENT_ROLE"] == "manager":
+            admin = "@" + env.get("AGENTTEAMS_ADMIN_USER", "admin") + ":" + env.get("AGENTTEAMS_MATRIX_DOMAIN", "")
+            if env["AGENTTEAMS_AGENT_ROLE"] == "manager" and msg["sender"] == admin:
                 context["AT_PRIVATE_RECIPIENT"] = msg["sender"]
             try:
                 answer = self.run(msg.get("coordination_session") or room,

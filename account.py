@@ -172,6 +172,11 @@ class Login:
                 return {"authenticated": not self.paused() and signed_in()}
             if not re.fullmatch("[0-9a-f]{32}", ticket):
                 raise ValueError()
+            if action == "models":
+                if self.paused() or not signed_in():
+                    raise RuntimeError("sign-in required")
+                import acp
+                return {"models": acp.available_models()}
             if action == "cancel":
                 self.clear(ticket)
                 return {"cancelled": True}

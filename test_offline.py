@@ -76,6 +76,57 @@ class Coordination(unittest.TestCase):
                 worker.assert_called_once_with({}, dict(operation="prepare_event", event=expected))
 
 
+class MemberModels(unittest.TestCase):
+    def test_options_and_guard(self):
+        from acp import apply_selection, model_catalog, SelectionUnavailable
+        rpc = Mock(session="target")
+        def options(model, effort):
+            return {"configOptions": [
+                {"id": "model", "currentValue": model, "options": [{"value": "fast", "name": "Fast"}]},
+                {"id": "thought_level", "currentValue": effort, "options": [{"value": "low"}]}]}
+        setup = options("initial", "high")
+        setup["models"] = {"availableModels": [{"modelId": "fast-low"}, {"modelId": "other-high"}]}
+        self.assertEqual(model_catalog(setup), [{"id": "fast", "name": "Fast", "efforts": ["low"]}])
+        apply_selection(rpc, setup, "", "")
+        rpc.rpc.assert_not_called()
+        rpc.rpc.side_effect = [options("fast", "high"), options("fast", "low"), options("initial", "low")]
+        apply_selection(rpc, setup, "fast", "low")
+        apply_selection(rpc, setup, "", "low")
+        self.assertEqual([c.kwargs["configId"] for c in rpc.rpc.call_args_list], ["model", "thought_level", "thought_level"])
+        with self.assertRaises(SelectionUnavailable):
+            apply_selection(rpc, setup, "unavailable", "")
+        with self.assertRaises(SelectionUnavailable):
+            apply_selection(rpc, setup, "", "xhigh")
+        rpc.rpc.side_effect = [options("wrong", "low")]
+        with self.assertRaises(SelectionUnavailable):
+            apply_selection(rpc, setup, "fast", "")
+
+    def test_only_private_admin_gets_member_controls(self):
+        for sender, role, allowed in [("@admin:test", "manager", True), ("@other:test", "manager", False),
+                                      ("@admin:test", "worker", False)]:
+            instance = Mock()
+            instance.get.return_value = None
+            instance.run.return_value = "NO_REPLY"
+            msg = dict(room_id="room", event_id="event", sender=sender, body="choices")
+            bridge.Bridge.chat(instance, Mock(), msg, dict(AGENTTEAMS_AGENT_ROLE=role, AGENTTEAMS_MATRIX_DOMAIN="test"))
+            self.assertEqual(instance.run.call_args.args[2].get("AT_PRIVATE_RECIPIENT"), sender if allowed else None)
+
+    def test_private_manager_controls(self):
+        # Load the same tool module as its unprivileged identity without granting real control access.
+        with patch("os.getuid", return_value=10302), patch.dict(os.environ, AGENTTEAMS_AGENT_ROLE="worker"):
+            import tools
+        with patch.object(subprocess, "run") as run:
+            for role in ("manager", "worker"):
+                tools.manage(dict(action="create_" + role, name="dev", nativeModel="gemini-helium", nativeEffort="low"))
+                cmd = run.call_args.args[0]
+                self.assertIn("--native-model=gemini-helium", cmd)
+                self.assertNotIn("--model", cmd)
+                tools.manage(dict(action="update_" + role, name="dev", nativeEffort=""))
+                self.assertEqual(run.call_args.args[0][1:], ["update", role, "--name", "dev", "--native-effort="])
+                with self.assertRaises(ValueError):
+                    tools.manage(dict(action="update_" + role, name="dev", nativeModel="--runtime=other"))
+
+
 class Native(unittest.TestCase):
     @classmethod
     def setUpClass(cls):

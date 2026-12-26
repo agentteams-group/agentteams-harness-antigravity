@@ -81,7 +81,10 @@ class Turn:
             if context["role"] in ("manager", "leader") and env.get("AGENTTEAMS_CONTROLLER_URL"):
                 scope = (config.get("team") or {}).get("name") if context["role"] == "leader" else None
                 context["roster"] = worker(env, dict(operation="roster", role=context["role"], team=scope))
-            self.bindings = {"desired": {"mcpServers": (config.get("desired") or {}).get("mcpServers", [])}}
+            desired = config.get("desired") or {}
+            self.native_model = desired.get("nativeModel", "")
+            self.native_effort = desired.get("nativeEffort", "")
+            self.bindings = {"desired": {"mcpServers": desired.get("mcpServers", [])}}
             admin = "@" + env.get("AGENTTEAMS_ADMIN_USER", "admin") + ":" + env["AGENTTEAMS_MATRIX_DOMAIN"]
             self.interaction = Interaction(client, msg["room_id"], env["AGENTTEAMS_MATRIX_USER_ID"],
                                            msg["sender"], config, admin, cancelled)
