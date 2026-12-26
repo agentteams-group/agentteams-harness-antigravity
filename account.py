@@ -97,7 +97,8 @@ def login_failure(output):
     lower = output.lower()
     if b"not currently available in your location" in lower:
         return {"reason": "region_unavailable"}
-    if b"verification required" in lower or b"verify account:" in lower:
+    if (b"verification required" in lower or b"verify account:" in lower
+            or (b"verification" in lower and b"https://accounts.google.com/v3/signin/" in output)):
         result = {"reason": "verification_required"}
         for raw in re.findall(rb'https://accounts\.google\.com/v3/signin/[^\s\x1b<>"]+', output):
             if len(raw) <= 8192 and raw.isascii() and b"\\" not in raw:
@@ -135,6 +136,9 @@ class Login:
             return True
 
     def invalidate(self):
+        # A failed logout or partial sign-in may leave the previous CLI account usable.
+        # Stop work across restarts until a new sign-in passes the CLI status check.
+        (STATE / "paused").write_text("login")
         (CONTROL / "matrix").unlink(missing_ok=True)
         self.epoch += 1
         (STATE / "epoch").write_text(str(self.epoch))

@@ -27,7 +27,9 @@ card. Alternatively request a card in a private Manager conversation.
 If Google requests extra account verification, follow the Google link in the
 submitting card, complete verification there and request a fresh sign-in.
 The challenge is transient. Never paste a verification link in chat.
-Check status there, or sign out before retiring a member. Reauthorization
+Check status on the card, or sign out before retiring a member. Submitting a
+new code or requesting sign-out pauses work across restarts. If either fails,
+retry sign-out to clear the CLI account or complete a fresh login to resume. Reauthorization
 is per member. No public callback listener is required.
 
 ## Trust boundary

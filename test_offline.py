@@ -70,6 +70,7 @@ class Native(unittest.TestCase):
         for origin in ["accounts.google.com.other.invalid", "accounts.google.com@other.invalid"]:
             self.assertEqual(account.login_failure(b"Verify account: " + url.replace("accounts.google.com", origin).encode()),
                              {"reason": "verification_required"})
+        self.assertEqual(account.login_failure(b"Account verification is required: " + url.encode())["url"], url)
         self.assertEqual(account.login_failure(url.encode()), {})
         self.assertEqual(account.login_failure(b"not currently available in your location"),
                          {"reason": "region_unavailable"})
@@ -84,6 +85,35 @@ class Native(unittest.TestCase):
         login.request("cancel", "a" * 32)
         with self.assertRaises(ValueError):
             login.request("submit", "a" * 32, "expired")
+
+    def test_failed_account_change_stays_paused_until_verified(self):
+        login = account.Login()
+        ticket = "b" * 32
+        marker = account.CONTROL / "matrix"
+        marker.touch()
+        self.addCleanup((account.STATE / "paused").unlink, missing_ok=True)
+        self.addCleanup(marker.unlink, missing_ok=True)
+        with patch.object(account, "signed_in", return_value=True) as status:
+            with patch.object(account, "launch", side_effect=OSError("logout unavailable")):
+                with self.assertRaises(OSError):
+                    login.request("logout", "")
+            self.assertFalse(marker.exists())
+            self.assertFalse(account.Login().request("status", "")["authenticated"])
+            status.assert_not_called()
+            for output, verified in [(b"Account verification is required: https://accounts.google.com/v3/signin/example", True),
+                                     (b"", False), (b"", True)]:
+                login = account.Login()
+                login.ticket, login.proc = ticket, Mock(returncode=0)
+                login.proc.communicate.return_value = (b"", output)
+                status.return_value = verified
+                response = login.request("submit", ticket, "fixture")
+                self.assertEqual(response["authenticated"], verified and not output)
+                self.assertEqual(account.Login().paused(), not response["authenticated"])
+                if output:
+                    self.assertEqual(response["reason"], "verification_required")
+                with self.assertRaises(ValueError):
+                    login.request("submit", ticket, "replay")
+            self.assertTrue(account.Login().request("status", "")["authenticated"])
 
     def test_isolation(self):
         file = account.ROOT / "canary"
