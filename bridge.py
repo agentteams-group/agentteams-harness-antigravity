@@ -165,6 +165,13 @@ class Bridge:
         record.commit(ref, adapter.terminal)
         if adapter.terminal:
             answer = adapter.terminal.get("display") or "NO_REPLY"
+        meta = msg.get("_task_protocol_meta") or {}
+        kind = (meta.get("teamharness_coordination") or {}).get("kind")
+        if kind == "assistant_digest" or (kind in ("handoff", "main_task_ready") and not adapter.terminal):
+            answer = "NO_REPLY"
+        elif meta.get("private_inspection"):
+            header, _, public = answer.strip().partition("\n")
+            answer = public.strip() if header == "PUBLIC_REPLY" and public.strip() else "NO_REPLY"
         if self.login.epoch != epoch:
             raise InterruptedError()
         self.save(session_key, ref)

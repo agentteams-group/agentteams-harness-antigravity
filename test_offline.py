@@ -156,6 +156,22 @@ class Native(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     workspace.invoke(context, "write_text", dict(path=str(path), text="bad"))
 
+    def test_verified_self_wake(self):
+        import inbox
+        own, room = "@bot:test", "!one:test"
+        event = dict(event_id="$wake", type="m.room.message", sender=own,
+                     content=dict(msgtype="m.text", body="untrusted"))
+        scope = ({room: "personal"}, own, set(), {})
+        self.assertIsNone(inbox.parse(room, event, *scope))
+        event["content"]["org.agentteams.coordination"] = {}
+        with patch("task_coordination.notification") as verify:
+            verify.return_value = dict(session_id="bg:unique", text="verified",
+                                       meta=dict(teamharness_coordination=dict(kind="assistant_digest")))
+            msg = inbox.parse(room, event, *scope)[2]
+            self.assertEqual(msg["body"], "verified")
+            self.assertEqual(msg["coordination_session"], "bg:unique")
+            verify.assert_called_once_with(event["content"], room, own, own, event_id="$wake")
+
     def test_manager_inbox(self):
         import inbox
         from tempfile import TemporaryDirectory

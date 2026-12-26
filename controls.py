@@ -78,7 +78,9 @@ class Controls:
             self.group.close(status)
 
     def progress(self, name, key, args, started, result=None, failed=False):
-        if self.msg.get("_leader_intake") or name == "antigravity_member":
+        meta = self.msg.get("_task_protocol_meta") or {}
+        if (self.msg.get("_leader_intake") or name == "antigravity_member" or meta.get("private_inspection")
+                or (meta.get("teamharness_coordination") or {}).get("kind") == "assistant_digest"):
             return
         status = "failed" if failed else ("running" if result is None else "succeeded")
         block = dict(type="tool_call", tool_name=name, tool_call_id=key, status=status,

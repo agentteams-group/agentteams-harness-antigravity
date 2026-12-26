@@ -72,7 +72,7 @@ def private_owner(client, room, own, manager):
 
 def parse(room, raw, rooms, own, agents, transport, *, leader=False):
     sender, content = raw.get("sender"), raw.get("content") or {}
-    if not sender or sender == own or (raw.get("unsigned") or {}).get("redacted_because"):
+    if not sender or (raw.get("unsigned") or {}).get("redacted_because"):
         return
     if ("com.agentteams.answer" in content or "org.agentteams.approval" in content
             or "com.agentteams.control" in content or "m.new_content" in content
@@ -91,7 +91,7 @@ def parse(room, raw, rooms, own, agents, transport, *, leader=False):
         return ("task_notification" if assignment else "message", meta.get("task_id") if assignment else None,
                 dict(room_id=room, event_id=raw["event_id"], sender=sender, body=packet["text"],
                      coordination_session=packet["session_id"], _task_protocol_meta=packet["meta"]))
-    if room not in rooms or raw.get("type") != "m.room.message":
+    if sender == own or room not in rooms or raw.get("type") != "m.room.message":
         return
     direct = rooms[room] == "personal"
     policy = (transport.get("dm") or {}).get("policy") if direct else transport.get("groupPolicy")
@@ -131,7 +131,7 @@ class Managed:
         return self.joined.intersection(self.rooms)
 
     def classify(self, room, raw):
-        if room in self.owners and raw.get("sender") != self.owners[room]:
+        if room in self.owners and raw.get("sender") not in (self.own, self.owners[room]):
             return
         row = parse(room, raw, self.rooms, self.own, self.agents, self.transport)
         return row[:2] if row else None
@@ -180,7 +180,7 @@ class Managed:
                 if history_blocking(snapshot, room, row) and requires_room_history(row, self.own):
                     continue
                 raw = {**row["input"], "event_id": row["event_id"]}
-                if room in self.owners and raw.get("sender") != self.owners[room]:
+                if room in self.owners and raw.get("sender") not in (self.own, self.owners[room]):
                     continue
                 parsed = parse(room, raw, rooms, self.own, self.agents, self.transport,
                                leader=is_leader_intake(row))
@@ -229,11 +229,13 @@ class Managed:
             answer = claim["saved_result"]
         else:
             return
+        packet = msg.get("_task_protocol_meta", {}).get("teamharness_coordination", {})
+        if packet.get("kind") == "assistant_digest":
+            return matrix.message_cancel(identity)
         if msg.get("_leader_intake") and quiet_leader_result(answer):
             return matrix.message_complete(identity)
         if answer.strip() == "NO_REPLY":
             from mcp.common.task_native import invoke
-            packet = msg.get("_task_protocol_meta", {}).get("teamharness_coordination", {})
             if packet.get("id") and packet["kind"] not in ("assistant_digest", "task_persist"):
                 status = invoke(dict(operation="admit_event", action="retry", eventId=packet["id"],
                                      nativeEventId=msg["event_id"]))
