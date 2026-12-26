@@ -1,4 +1,5 @@
 """Durable Matrix intake and task recovery for the native Docker runtime."""
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -94,10 +95,24 @@ class Bridge:
             self.db.execute("INSERT OR REPLACE INTO state VALUES (?,?)", (key, value))
 
     def run(self, key, text, env, cancelled=lambda: False, *, client, msg, identity=None, owner=None, context=None):
-        with Controls(client, msg, identity, owner) as controls:
-            return self.execute(key, text, env, cancelled, client, msg, identity, owner, context, controls)
+        epoch = self.login.epoch
+        if self.login.paused():
+            raise InterruptedError()
+        try:
+            with Controls(client, msg, identity, owner) as controls:
+                return self.execute(key, text, env, cancelled, client, msg, identity, owner, context, controls, epoch)
+        except (acp.LoginRequired, acp.QuotaExhausted) as error:
+            quota = isinstance(error, acp.QuotaExhausted)
+            if self.login.pause(epoch, "quota" if quota else "login"):
+                event("antigravity.paused", reason=type(error).__name__)
+                reason = "Account quota exhausted. Wait for quota to reset." if quota else "Sign-in expired."
+                if not (msg.get("_task_protocol_meta") or {}).get("private_inspection"):
+                    client.send_text(msg["room_id"], "Antigravity paused. " + reason +
+                                     " Reconnect in Dashboard → Model Connections to resume.",
+                                     transaction_key=f"account-pause/{epoch}", progress_only=True)
+            raise InterruptedError() from None
 
-    def execute(self, key, text, env, cancelled, client, msg, identity, owner, context, controls):
+    def execute(self, key, text, env, cancelled, client, msg, identity, owner, context, controls, epoch):
         role = env["AGENTTEAMS_AGENT_ROLE"]
         media = None
         if msg.get("mxc_url"):
@@ -117,12 +132,13 @@ class Bridge:
         instructions += "\n" + "\n".join((self.assets.current or {}).values())
         start = time.monotonic()
         with self.login.lock:
+            if self.login.epoch != epoch or self.login.paused():
+                raise InterruptedError()
             if not account.signed_in():
                 raise acp.LoginRequired()
-            epoch = self.login.epoch
         session_key = "session/" + str(epoch) + "/" + role + "/" + key
         def stop():
-            return self.login.epoch != epoch or controls.poll() or cancelled()
+            return self.login.epoch != epoch or self.login.paused() or controls.poll() or cancelled()
         def interrupted():
             return self.login.epoch != epoch or adapter.failed or (not adapter.in_operation and stop())
         adapter = Turn(env, client, msg, context or prepare(role, msg, env), stop, identity, owner)
@@ -131,8 +147,12 @@ class Bridge:
         adapter.controls = controls
         adapter.context["runId"] = controls.run
         adapter.record = record
-        prompt = record.marker + "\n" + instructions + "\n" + adapter.prompt(text)
         ref = record.resume(self.get(session_key))
+        # Only reuse a snapshot the same native session has already committed.
+        snapshot = hashlib.sha256(instructions.encode()).hexdigest()
+        if ref and self.get("instructions/" + ref) == snapshot:
+            instructions = ""
+        prompt = record.marker + "\n" + instructions + "\n" + adapter.prompt(text)
         supplements = 0
         for _ in range(8):
             ref, answer, usage = acp.turn(prompt, env["TEAMHARNESS_WORKSPACE"], env,
@@ -174,6 +194,7 @@ class Bridge:
             answer = public.strip() if header == "PUBLIC_REPLY" and public.strip() else "NO_REPLY"
         if self.login.epoch != epoch:
             raise InterruptedError()
+        self.save("instructions/" + ref, snapshot)
         self.save(session_key, ref)
         event("antigravity.turn", role=role, elapsed_ms=int((time.monotonic() - start) * 1000),
               usage_available=bool(usage))
@@ -282,7 +303,9 @@ class Bridge:
             admin = "@" + os.getenv("AGENTTEAMS_ADMIN_USER", "admin") + ":" + os.environ["AGENTTEAMS_MATRIX_DOMAIN"]
             direct(self, client, own, rooms, agents, matrix, admin, env, account.STATE)
             recovery_scanned()
-        (account.CONTROL / "matrix").touch()
+        with self.login.lock:
+            if not self.login.paused():
+                (account.CONTROL / "matrix").touch()
 
 
 def main():
@@ -296,7 +319,7 @@ def main():
         while True:
             try:
                 with server.login.lock:
-                    ready = account.signed_in()
+                    ready = not server.login.paused() and account.signed_in()
                     if not ready:
                         (account.CONTROL / "matrix").unlink(missing_ok=True)
                 if ready:

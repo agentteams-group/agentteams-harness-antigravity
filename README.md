@@ -63,6 +63,9 @@ device-bound Worker delivery and the common Task recovery APIs. In a
 verified private Manager room, request a sign-in card for the target member.
 Authorization must be completed in Dashboard. Never paste codes into chat.
 A first Manager without a usable account must be authorized in Dashboard.
+When the CLI reports an expired login or exhausted quota, the adapter
+pauses further calls across restarts. Wait for quota to reset when needed,
+then reconnect in Model Connections to resume. No fallback provider is used.
 The private volume is scoped to one member UID and stays on this Docker host.
 
 See [admission evidence](ADMISSION.md) before deploying. The adapter does

@@ -53,6 +53,7 @@ def prepare(role, msg, env):
 
 class Turn:
     def __init__(self, env, client, msg, context, cancelled, identity=None, owner=None):
+        context["role"] = task_native.native_role(env["AGENTTEAMS_AGENT_ROLE"])
         self.context = context
         self.registrations = {"task": {"origin": "agentteams.common.task_native",
                                        "entrypoint": str(Path(task_native.__file__).resolve())}}
@@ -72,6 +73,9 @@ class Turn:
         if env.get("TEAMHARNESS_RUNTIME_CONFIG"):
             import yaml
             config = yaml.safe_load(Path(env["TEAMHARNESS_RUNTIME_CONFIG"]).read_bytes())
+            if context["role"] in ("manager", "leader") and env.get("AGENTTEAMS_CONTROLLER_URL"):
+                scope = (config.get("team") or {}).get("name") if context["role"] == "leader" else None
+                context["roster"] = worker(env, dict(operation="roster", role=context["role"], team=scope))
             self.bindings = {"desired": {"mcpServers": (config.get("desired") or {}).get("mcpServers", [])}}
             admin = "@" + env.get("AGENTTEAMS_ADMIN_USER", "admin") + ":" + env["AGENTTEAMS_MATRIX_DOMAIN"]
             self.interaction = Interaction(client, msg["room_id"], env["AGENTTEAMS_MATRIX_USER_ID"],
@@ -105,6 +109,8 @@ class Turn:
             text += "\n" + context["fact"] + "\n" + json.dumps(visible, ensure_ascii=False)
         if context.get("sources") and context["role"] in ("manager", "leader"):
             text += "\nThe current input is bound automatically. Omit inputId when creating its task."
+        if context.get("roster"):
+            text += "\nRegistered public team identities:\n" + json.dumps(context["roster"], ensure_ascii=False)
         if context.get("planning"):
             text += "\nPlan these admitted tasks with an overview: " + json.dumps(context["planning"])
         admission = task_native.invoke(dict(operation="canonical_admit", context=context))

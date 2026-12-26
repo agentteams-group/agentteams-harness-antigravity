@@ -19,13 +19,17 @@ allowlist and no model selector.
 | Task flow cases | Local evidence | Still required on a deployed stack |
 | --- | --- | --- |
 | FLOW-01–03, 13 | Leader create verifies original event and requester, native receipt and a single reply | Room overview before dispatch, reply and room identity |
-| FLOW-04–06, 14 | Role catalogs and actual ACP tool result | Execution, review, completion and original-room return |
+| FLOW-04–06, 14 | Role catalogs, registered Team resource lookup with a different display name and actual ACP tool result | Execution, review, completion and original-room return |
 | FLOW-07–08, 16, 21, 27–29 | Official CLI, MCP process, Task terminal hook, local trace parentage, content disabled | Real provider, Collector, UI visibility, performance |
-| FLOW-09–12, 19 | Two rooms per role, one waiting on approval, duplicate suppression, native transcript digest | Interruptions, pending delivery, restart, handoff and return |
+| FLOW-09–12, 19 | Two rooms per role, one waiting on approval, duplicate suppression, native transcript digest, saved reply recovery on a changed device, corrupt reply rejection | Interruptions, live pending delivery, restart, handoff and return |
 | FLOW-15, 17–18 | Role filtering and bounded Task file access | Rework DAG, mixed roles and large contexts |
 | FLOW-20, 22–23 | Wrong room, participant, agent and context rejected, valid approval and question answered | Live stop, steer, approval expiry across restart |
 | FLOW-24–26 | Assigned workspace boundary, symlink denial, remote session loss | Large artifacts, checksum and exact revision delivery |
 | FLOW-30–32 | Raw tool status blocks checked | Original and Task room cards, downloads and collapsed UI |
+
+The offline fault test injects authorization and quota exceptions at the
+turn boundary. Each blocks further turns across restarts and sends one
+sanitized progress notice. Live provider error mapping remains unverified.
 
 ## Release gate
 

@@ -235,6 +235,105 @@ class Native(unittest.TestCase):
         client.sync.side_effect = sync
         self.assertEqual(gate.ask("Pick", ["A", "B"])["responses"][0]["selected"], ["1"])
 
+    def test_managed_recovery_delivery(self):
+        import inbox
+        import hashlib
+        import io
+        from urllib.error import HTTPError
+        managed = object.__new__(inbox.Managed)
+        managed.own = "@bot:test"
+        managed.bridge, managed.client, managed.matrix = Mock(), Mock(), Mock()
+        matrix, client = managed.matrix, managed.client
+        identity = dict(instance_id="instance", process_id="process", generation=1, event_key="key")
+        body = "saved response"
+        checkpoint = dict(delivery="pending", version=1, reply_txn="txn", reply_attempt={"state": "ready"},
+                          result=dict(size=len(body), sha256=hashlib.sha256(body.encode()).hexdigest()))
+        matrix.message_claim.return_value = dict(identity=identity, recovery="deliver", saved_result=body,
+                                                 execution=dict(checkpoint=checkpoint))
+        def bind(current, cp):
+            client.send_content.assert_not_called()
+            return dict(execution=dict(**current, runtime="antigravity", state="active", checkpoint=cp))
+        matrix.message_checkpoint.side_effect = bind
+        def request(method, path, data):
+            if path.endswith("/m.room.encryption/"):
+                raise HTTPError(path, 404, "", {}, io.BytesIO(b'{"errcode":"M_NOT_FOUND"}'))
+            if path.endswith("/whoami"):
+                return dict(user_id=managed.own, device_id="dev")
+            if "/messages?" in path:
+                return dict(chunk=[dict(sender=managed.own, type="m.room.message", event_id="$sent",
+                            content={"org.agentteams.reply_txn": "txn", "msgtype": "m.text", "body": body})])
+            self.fail(path)
+        client.request.side_effect = request
+        client.send_content.return_value = "$sent"
+        msg = dict(room_id="!room:test", event_id="$source")
+        managed.message("key", "room", msg, {})
+        matrix.message_checkpoint.assert_called_once()
+        matrix.message_delivered.assert_called_once_with(identity, "$sent")
+        self.assertEqual(client.send_content.call_args.args[1]["m.relates_to"]["m.in_reply_to"]["event_id"], "$source")
+        checkpoint["reply_attempt"] = dict(state="sending", user_id=managed.own, device_id="old")
+        managed.message("key", "room", msg, {})
+        self.assertEqual(matrix.message_delivered.call_count, 2)
+        client.send_content.assert_called_once()
+        managed.bridge.run.assert_not_called()
+        checkpoint["result"]["sha256"] = "0" * 64
+        with self.assertRaises(bridge.RecoveryConflict):
+            managed.message("key", "room", msg, {})
+        client.send_content.assert_called_once()
+
+    def test_provider_pause(self):
+        for failure, notice in [(bridge.acp.LoginRequired, "expired"), (bridge.acp.QuotaExhausted, "quota")]:
+            login = account.Login()
+            client = Mock()
+            b = bridge.Bridge(sqlite3.connect(":memory:"), login)
+            try:
+                with patch.object(b, "execute", side_effect=failure("sensitive details")) as call:
+                    for _ in range(2):
+                        with self.assertRaises(InterruptedError):
+                            b.run("key", "hello", {}, client=client, msg=dict(room_id="!one:test"))
+                    call.assert_called_once()
+                self.assertTrue(account.Login().paused())
+                self.assertFalse(login.request("status", "")["authenticated"])
+                client.send_text.assert_called_once()
+                self.assertIn(notice, client.send_text.call_args.args[1])
+                self.assertNotIn("sensitive", str(client.send_text.call_args))
+            finally:
+                (account.STATE / "paused").unlink(missing_ok=True)
+                b.db.close()
+
+    def test_public_roster(self):
+        from turn import Turn
+        class Directory(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                if self.headers.get("Authorization") != "Bearer fixture":
+                    return self.send_error(403)
+                data = {"/api/v1/teams/team-api": dict(name="team-api", members=[
+                            dict(name="developer", matrixUserID="@dev:test")]),
+                        "/api/v1/teams": dict(teams=[dict(name="team-api", leaderName="lead")]),
+                        "/api/v1/workers": dict(workers=[dict(name="lead", matrixUserID="@lead:test")])}
+                if self.path not in data:
+                    return self.send_error(404)
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(json.dumps(data[self.path]).encode())
+        with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Directory) as api:
+            threading.Thread(target=api.serve_forever, daemon=True).start()
+            config = Path("/tmp/registered.yaml")
+            config.write_text("team: {name: 研发小队, resourceName: team-api}")
+            config.chmod(0o644)
+            env = dict(TEAMHARNESS_RUNTIME_CONFIG=str(config), TEAMHARNESS_WORKSPACE="/tmp",
+                       AGENTTEAMS_CONTROLLER_URL=f"http://127.0.0.1:{api.server_port}",
+                       AGENTTEAMS_AUTH_TOKEN="fixture", AGENTTEAMS_MATRIX_DOMAIN="test",
+                       AGENTTEAMS_MATRIX_USER_ID="@bot:test", PATH=os.environ["PATH"])
+            for role, expected in (("leader", "@dev:test"), ("manager", "@lead:test"), ("worker", None)):
+                env["AGENTTEAMS_AGENT_ROLE"] = role
+                adapter = Turn(env, Mock(), dict(room_id="!room:test", sender="@user:test", event_id="$test"),
+                               dict(role=role), lambda: False)
+                if expected:
+                    self.assertIn(expected, json.dumps(adapter.context["roster"]))
+                else:
+                    self.assertNotIn("roster", adapter.context)
+            api.shutdown()
+
     def test_real_acp(self):
         settings = account.ROOT / ".gemini/antigravity-cli/settings.json"
         settings.parent.mkdir(parents=True, exist_ok=True)
@@ -273,6 +372,7 @@ class Native(unittest.TestCase):
                     client.send_text.side_effect = lambda room, *a, **k: other.set() if room == "!two:test" else None
                     client.request.return_value = {"joined": {"@admin:test": {}, "@bot:test": {}}}
                     b = bridge.Bridge(sqlite3.connect(":memory:", check_same_thread=False), account.Login())
+                    b.assets.current = {"demo": "fixture-skill-snapshot"}
                     def submit(i, room):
                         msg = dict(room_id=room, event_id=f"${i}", sender="@admin:test", body="hello")
                         return b.sessions.submit(("direct", room), b.chat, client, msg, env)
@@ -298,6 +398,9 @@ class Native(unittest.TestCase):
                     self.assertEqual(b.db.execute("SELECT count(distinct v) FROM state WHERE k LIKE 'session/%'").fetchone()[0], 2)
                     for (ref,) in b.db.execute("SELECT v FROM state WHERE k LIKE 'session/%'"):
                         self.assertTrue(journal.digest(ref))
+                        inputs = [json.loads(line) for line in journal.transcript(ref).read_text().splitlines()]
+                        self.assertEqual(sum("fixture-skill-snapshot" in row.get("content", "") for row in inputs
+                                             if row.get("type") == "USER_INPUT" and row.get("status") == "DONE"), 1)
                         with self.assertRaises(bridge.RecoveryConflict):
                             journal.evidence(ref, "absent-source")
                     b.db.close()

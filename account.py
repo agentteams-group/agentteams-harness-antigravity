@@ -109,6 +109,17 @@ class Login:
         self.ticket = None
         self.url = None
 
+    def paused(self):
+        return (STATE / "paused").exists()
+
+    def pause(self, epoch, reason):
+        with self.lock:
+            if self.epoch != epoch or self.paused():
+                return False
+            (STATE / "paused").write_text(reason)
+            (CONTROL / "matrix").unlink(missing_ok=True)
+            return True
+
     def invalidate(self):
         (CONTROL / "matrix").unlink(missing_ok=True)
         self.epoch += 1
@@ -140,7 +151,7 @@ class Login:
                         raise RuntimeError("logout failed")
                 return {"authenticated": False}
             if action == "status":
-                return {"authenticated": signed_in()}
+                return {"authenticated": not self.paused() and signed_in()}
             if not re.fullmatch("[0-9a-f]{32}", ticket):
                 raise ValueError()
             if action == "cancel":
@@ -184,7 +195,10 @@ class Login:
                     out, err = self.proc.communicate((code + "\n").encode(), timeout=35)
                     if b"not currently available in your location" in out + err:
                         return {"authenticated": False, "reason": "region_unavailable"}
-                    return {"authenticated": self.proc.returncode == 0 and signed_in()}
+                    ok = self.proc.returncode == 0 and signed_in()
+                    if ok:
+                        (STATE / "paused").unlink(missing_ok=True)
+                    return {"authenticated": ok}
                 finally:
                     self.clear(ticket)
             raise ValueError()
