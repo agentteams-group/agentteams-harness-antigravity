@@ -93,6 +93,20 @@ def signed_in():
             return False
 
 
+def login_failure(output):
+    lower = output.lower()
+    if b"not currently available in your location" in lower:
+        return {"reason": "region_unavailable"}
+    if b"verification required" in lower or b"verify account:" in lower:
+        result = {"reason": "verification_required"}
+        for raw in re.findall(rb'https://accounts\.google\.com/v3/signin/[^\s\x1b<>"]+', output):
+            if len(raw) <= 8192 and raw.isascii() and b"\\" not in raw:
+                result["url"] = raw.decode("ascii")
+                break
+        return result
+    return {}
+
+
 def google_url(text):
     for raw in re.findall(r'https://[^\s\x1b<>"]+', text):
         url = urlsplit(raw)
@@ -193,8 +207,9 @@ class Login:
                         raise ValueError()
                     self.invalidate()
                     out, err = self.proc.communicate((code + "\n").encode(), timeout=35)
-                    if b"not currently available in your location" in out + err:
-                        return {"authenticated": False, "reason": "region_unavailable"}
+                    failure = login_failure(out + b"\n" + err)
+                    if failure:
+                        return {"authenticated": False, **failure}
                     ok = self.proc.returncode == 0 and signed_in()
                     if ok:
                         (STATE / "paused").unlink(missing_ok=True)

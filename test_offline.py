@@ -63,6 +63,17 @@ class Native(unittest.TestCase):
             raise RuntimeError("expected offline disposable container")
         account.prepare()
 
+    def test_verification_required(self):
+        url = "https://accounts.google.com/v3/signin/example?request=ephemeral"
+        self.assertEqual(account.login_failure(b"Verification required\n" + url.encode()),
+                         {"reason": "verification_required", "url": url})
+        for origin in ["accounts.google.com.other.invalid", "accounts.google.com@other.invalid"]:
+            self.assertEqual(account.login_failure(b"Verify account: " + url.replace("accounts.google.com", origin).encode()),
+                             {"reason": "verification_required"})
+        self.assertEqual(account.login_failure(url.encode()), {})
+        self.assertEqual(account.login_failure(b"not currently available in your location"),
+                         {"reason": "region_unavailable"})
+
     def test_login(self):
         self.assertFalse(account.signed_in())
         login = account.Login()

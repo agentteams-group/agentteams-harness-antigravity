@@ -24,6 +24,9 @@ Set `AGENTTEAMS_ANTIGRAVITY_IMAGE` on the Docker Controller to this image
 In Dashboard open Model Connections, select the member, request a sign-in
 link, sign in at Google and enter the single-use code only in the protected
 card. Alternatively request a card in a private Manager conversation.
+If Google requests extra account verification, follow the Google link in the
+submitting card, complete verification there and request a fresh sign-in.
+The challenge is transient. Never paste a verification link in chat.
 Check status there, or sign out before retiring a member. Reauthorization
 is per member. No public callback listener is required.
 
