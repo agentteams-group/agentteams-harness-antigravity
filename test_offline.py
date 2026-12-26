@@ -311,6 +311,39 @@ class Native(unittest.TestCase):
             b.chat.assert_called_once()
         b.db.close()
 
+    def test_manager_delivery_after_native_commit(self):
+        import turn
+        from mcp.common import task_native
+        db = sqlite3.connect(":memory:")
+        self.addCleanup(db.close)
+        b = bridge.Bridge(db, account.Login())
+        env = dict(AGENTTEAMS_AGENT_ROLE="manager", AGENTTEAMS_CONTROLLER_URL="http://controller.invalid",
+                   TEAMHARNESS_WORKSPACE="/tmp")
+        msg = dict(room_id="!original:test", event_id="$source", sender="@admin:test", body="Which file?")
+        data = dict(eventId="delivery", taskId="task-1", roomId=msg["room_id"], reportMessageId="$report",
+                    report="Verified result", status="completed", sourceEventId="$original",
+                    artifacts=[dict(name="result.txt", taskId="exec-1", artifactId="a1", messageId="$file")])
+        def fixture(env, request):
+            if request["operation"] == "delivery_context":
+                return task_native.invoke(request, get_json=lambda _: dict(deliveries=[data]))
+            return []
+        context = dict(role="manager", sources=[])
+        with patch.object(bridge, "worker", side_effect=fixture), patch.object(turn, "worker", return_value=[]), \
+                patch.object(account, "signed_in", return_value=True), patch.object(bridge, "Record") as record, \
+                patch.object(bridge.acp, "turn", return_value=("ref", "answer", None)) as infer:
+            record.return_value.marker = "marker"
+            record.return_value.resume.side_effect = lambda ref: ref
+            record.return_value.commit.side_effect = [bridge.RecoveryConflict("unconfirmed"), None, None, None, None]
+            def ask(body):
+                b.run(msg["room_id"], body, env, client=Mock(), msg=msg, context=context)
+                return infer.call_args.args[0]
+            with self.assertRaises(bridge.RecoveryConflict):
+                ask("Which file?")
+            self.assertIn("result.txt", ask("Which file?"))
+            self.assertNotIn("result.txt", ask("Next request"))
+            record.return_value.resume.side_effect = lambda ref: None
+            self.assertIn("result.txt", ask("New session"))
+
     def test_acp_protocol_failures(self):
         import acp
         import io

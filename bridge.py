@@ -17,7 +17,7 @@ import acp
 import tracing
 from assets import Assets, worker
 from journal import Record
-from turn import Turn, prepare
+from turn import Turn, prepare, task_native
 from controls import Controls, Stopped
 from inbox import Managed, Sessions, direct
 from matrix_channel import MatrixClient, matrix_transaction_id
@@ -152,6 +152,18 @@ class Bridge:
         adapter.context["runId"] = controls.run
         adapter.record = record
         ref = record.resume(self.get(session_key))
+        # Delivery is performed by Core under the Manager identity. Bind its
+        # read cursor to the current room and native session, never to the user.
+        delivery = {}
+        if (role == "manager" and env.get("AGENTTEAMS_CONTROLLER_URL")
+                and msg["event_id"].startswith("$")
+                and not (msg.get("_task_protocol_meta") or {}).get("teamharness_coordination")):
+            cursor = "delivery/" + session_key
+            saved = json.loads(self.get(cursor) or "{}")
+            middle = saved["middle"] if ref and saved.get("session") == ref else {}
+            delivery = worker(env, dict(operation="delivery_context", room=msg["room_id"],
+                                        middle=middle, inputText=text))
+            text = "\n".join([*delivery["facts"], text])
         # Only reuse a snapshot the same native session has already committed.
         snapshot = hashlib.sha256(instructions.encode()).hexdigest()
         if ref and self.get("instructions/" + ref) == snapshot:
@@ -198,6 +210,10 @@ class Bridge:
             answer = public.strip() if header == "PUBLIC_REPLY" and public.strip() else "NO_REPLY"
         if self.login.epoch != epoch:
             raise InterruptedError()
+        if delivery.get("acknowledgements"):
+            updated = task_native.invoke(dict(operation="ack_delivery_context", middle=middle,
+                                               acknowledgements=delivery["acknowledgements"]))
+            self.save(cursor, json.dumps(dict(session=ref, middle=updated)))
         self.save("instructions/" + ref, snapshot)
         self.save(session_key, ref)
         event("antigravity.turn", role=role, elapsed_ms=int((time.monotonic() - start) * 1000),
