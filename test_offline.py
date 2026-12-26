@@ -56,6 +56,26 @@ class Model(http.server.BaseHTTPRequestHandler):
         pass
 
 
+class Coordination(unittest.TestCase):
+    def test_phase_admission(self):
+        import turn
+        for kind in ("task_assigned", "task_persist", "assistant_digest",
+                     "handoff", "task_submitted", "main_task_ready"):
+            packet = dict(id="delivery", kind=kind)
+            msg = dict(room_id="room", event_id="$event",
+                       _task_protocol_meta=dict(teamharness_coordination=packet))
+            with self.subTest(kind=kind), patch.object(turn, "worker", return_value={"ok": True}) as worker, \
+                    patch.object(turn.task_native, "invoke", return_value=dict(active=True, pending_task_ids=["x"])) as admit:
+                phase = kind in ("handoff", "task_submitted", "main_task_ready")
+                turn.prepare("team_leader" if phase else "worker", msg, {})
+                if phase:
+                    admit.assert_called_once_with(dict(operation="admit_event", eventId="delivery", nativeEventId="$event"))
+                else:
+                    admit.assert_not_called()
+                expected = dict(packet, pending_task_ids=["x"]) if kind == "handoff" else packet
+                worker.assert_called_once_with({}, dict(operation="prepare_event", event=expected))
+
+
 class Native(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
