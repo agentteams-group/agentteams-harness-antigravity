@@ -78,3 +78,31 @@ not support encrypted Matrix rooms, arbitrary shell tools or a standalone
 model health probe. Account health stays unknown until live eligibility and
 model behavior are verified. Installing a fresh stack still requires an
 operator-provided image.
+
+## Task Python execution
+
+An assigned execution can use `write_text` to stage UTF-8 source in
+`outputDirectory`. Call `run_python` with basenames, for example
+`{"script":"test_scale.py","inputs":["scale.py"]}` to run a test suite,
+or `{"script":"deck.py","output":"debate.pptx"}` to generate a file with
+python-pptx. Write to the declared filename in the current directory.
+Use Task submit with the resulting filenames for delivery. Generating a
+file alone does not publish it.
+
+The normal tool policy and one-shot approval checks apply. A fresh process
+gets a private copy of the script and up to 12 named UTF-8 inputs (256 KiB
+each). It has no inherited service variables, login home access, network,
+shell or subprocess access. It can write a single pre-created output and
+a bounded log. Only a successful exit with a nonempty output replaces the
+destination. Review any generated file before opening it.
+
+Requires native Linux arm64 or amd64 with Landlock ABI 3 or newer, seccomp
+and libseccomp2. Unsupported hosts fail the execution without running the
+script unrestricted. Limits are 10 CPU seconds, 15 wall seconds, 384 MiB of
+address space, 16 MiB per file and 4096 log bytes returned to the agent.
+Run the execution suite independently of the login tests.
+
+```sh
+docker run --rm -i --network none --cap-drop ALL --security-opt no-new-privileges \
+  --user 10302:10302 --entrypoint /opt/venv/bin/python agentteams/antigravity:dev - -v < test_execution.py
+```

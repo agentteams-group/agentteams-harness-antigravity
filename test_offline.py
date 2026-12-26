@@ -173,6 +173,7 @@ class Native(unittest.TestCase):
             self.assertEqual("antigravity_member" in tools, role == "manager")
             self.assertEqual("message" in tools, role != "worker")
             self.assertIn("task", tools)
+            self.assertNotIn("run_python", tools)
 
     @staticmethod
     def approver(client):
@@ -193,6 +194,39 @@ class Native(unittest.TestCase):
                 "!other:test": {"timeline": {"events": [reply("@admin:test", answer="rejected")]}},
                 "!one:test": {"timeline": {"events": events}}}}}
         return sync
+
+    def test_execution_rejected_cancelled_and_replayed(self):
+        client = Mock()
+        client.request.return_value = {"joined": {"@admin:test": {}, "@bot:test": {}}}
+        gate = Interaction(client, "!one:test", "@bot:test", "@admin:test",
+                           {"member": {"personalRoomId": "!one:test"}}, "@admin:test")
+        sync = self.approver(client)
+        def reject(cursor, timeout):
+            batch = sync(cursor, timeout)
+            if cursor:
+                vote = batch["rooms"]["join"]["!one:test"]["timeline"]["events"][-1]
+                vote["content"][ANSWER]["answer"] = "rejected"
+            return batch
+        client.sync.side_effect = reject
+        args = dict(ServerName="team", ToolName="run_python", Arguments={"script": "job.py"})
+        call = dict(name="call_mcp_tool", toolCallId="request", rawInput=args, args=args)
+        frame = dict(toolCall=call, options=[dict(kind="allow_once", optionId="yes"),
+                                             dict(kind="reject_once", optionId="no")])
+        with patch("interactions.approval_mode", return_value="ask"):
+            self.assertEqual(gate.permission(frame), "no")
+            self.assertEqual(client.send_content.call_args.args[1][APPROVAL]["status"], "rejected")
+            self.assertIsNone(gate.permission(frame))
+            call["toolCallId"] = "cancelled"
+            gate.cancelled = lambda: True
+            self.assertIsNone(gate.permission(frame))
+            self.assertEqual(client.send_content.call_count, 2)
+        turn = object.__new__(bridge.Turn)
+        turn.allowed = {"approved": args}
+        with self.assertRaises(PermissionError):
+            turn.claim("run_python", {"script": "changed.py"})
+        self.assertEqual(turn.claim("run_python", args["Arguments"]), "approved")
+        with self.assertRaises(PermissionError):
+            turn.claim("run_python", args["Arguments"])
 
     def test_controls(self):
         client = Mock()

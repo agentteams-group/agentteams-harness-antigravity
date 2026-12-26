@@ -1,0 +1,32 @@
+name: Isolated Python
+on:
+  pull_request:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  execution:
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Build disposable runner with no account or workspace
+        run: |
+          docker build -t execution-test -f - . <<'EOF'
+          FROM python:3.12-slim-bookworm
+          RUN apt-get update && apt-get install -y --no-install-recommends libseccomp2
+          RUN python -m venv /opt/venv && /opt/venv/bin/pip install python-pptx==1.0.2
+          WORKDIR /opt/at
+          COPY workspace.py isolated_python.py test_execution.py ./
+          EOF
+      - name: Verify isolation, recovery and binary delivery on native Linux
+        run: |
+          docker run --rm --network none --user 10302:10302 --cap-drop ALL \
+            --security-opt no-new-privileges execution-test /opt/venv/bin/python -B test_execution.py -v
