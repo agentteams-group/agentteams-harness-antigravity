@@ -13,4 +13,12 @@ export TEAMHARNESS_SHARED_DIR=/home/member/shared
 export AGENTTEAMS_PLUGIN_DIR=/opt/agentteams/plugins/teamharness
 install -d -o root -g 10302 -m 0750 /run/member
 install -d -o 10302 -g 10302 -m 0700 /home/member "$TEAMHARNESS_WORKSPACE" "$TEAMHARNESS_SHARED_DIR"
+export AGENTTEAMS_OTEL_RUNTIME=antigravity
+# The member tool user needs a private mc configuration of its own.
+if [[ -f /root/.mc/config.json ]]; then
+    install -d -o 10302 -g 10302 -m 0700 /home/member/.mc
+    install -o 10302 -g 10302 -m 0600 /root/.mc/config.json /home/member/.mc/config.json
+fi
+python -I -c 'import sys, runpy; sys.path.insert(0, "/opt/agentteams/scripts/lib"); runpy.run_module("harness_health", run_name="__main__")' --runtime antigravity \
+    --member "$AGENTTEAMS_WORKER_NAME" --parent "$" &
 exec python -I /opt/at/bridge.py

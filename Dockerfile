@@ -18,13 +18,15 @@ RUN set -eu; case "$TARGETARCH" in \
     tar -xOzf /tmp/cli.tar.gz antigravity > /usr/local/bin/agy; chmod 755 /usr/local/bin/agy; rm /tmp/cli.tar.gz
 COPY --from=mc /usr/bin/mc /usr/local/bin/mc.bin
 COPY --from=controller /out/agt /usr/local/bin/agt
-RUN python -m venv /opt/venv && /opt/venv/bin/pip install --no-cache-dir PyYAML==6.0.3
+COPY --from=at /shared/lib/telemetry/requirements.txt /tmp/telemetry.txt
+RUN python -m venv /opt/venv && /opt/venv/bin/pip install --no-cache-dir -r /tmp/telemetry.txt
 COPY --from=at /shared/lib/ /opt/agentteams/scripts/lib/
 COPY --from=at /deepseek-harness/scripts/matrix_channel.py /opt/agentteams/transport/
 COPY --from=at /plugins/teamharness/ /opt/agentteams/plugins/teamharness/
+COPY --from=at /manager/agent/ /opt/agentteams/agent/
 COPY --from=at /LICENSE /usr/share/licenses/agentteams/LICENSE
 RUN chmod 755 /opt/agentteams/scripts/lib/mc-wrapper.sh && ln -sf /opt/agentteams/scripts/lib/mc-wrapper.sh /usr/local/bin/mc
-COPY account.py acp.py bridge.py relay.py tools.py at.md entrypoint.sh /opt/at/
+COPY controls.py remote.py before_model.py tracing.py journal.py assets.py workspace.py inbox.py interactions.py turn.py account.py acp.py bridge.py relay.py tools.py at.md entrypoint.sh /opt/at/
 COPY --chmod=755 health.py /opt/agentteams/harness-health
 WORKDIR /opt/at
 ENTRYPOINT ["/opt/venv/bin/python", "-I", "/opt/agentteams/scripts/lib/runtime_supervisor.py", "--runtime", "antigravity", "--", "/bin/bash", "/opt/at/entrypoint.sh"]

@@ -12,6 +12,7 @@ import threading
 import time
 
 import account
+import tracing
 
 
 class LoginRequired(Exception):
@@ -23,7 +24,7 @@ class QuotaExhausted(Exception):
 
 
 @contextlib.contextmanager
-def isolated_tools(env, workspace):
+def isolated_tools(env, workspace, adapter=None):
     # The CLI only gets the path to a one-turn Unix socket. Tool processes
     # cannot traverse this directory and never inherit the CLI's HOME.
     with tempfile.TemporaryDirectory(dir="/run") as directory, socket.socket(socket.AF_UNIX) as server:
@@ -47,12 +48,25 @@ def isolated_tools(env, workspace):
                         ["/usr/bin/setpriv", "--no-new-privs", "/opt/venv/bin/python", "-I",
                          "/opt/at/tools.py"], cwd=workspace, env=env, start_new_session=True,
                         user=account.TOOL_UID, group=account.TOOL_UID, extra_groups=[],
-                        stdin=peer, stdout=peer, stderr=subprocess.DEVNULL,
+                        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                     ) as proc:
-                        while proc.poll() is None and not done.wait(.1):
+                        from turn import serve_tools
+                        def close(proc=proc, peer=peer):
+                            while proc.poll() is None and not done.wait(.1):
+                                pass
+                            if proc.poll() is None:
+                                with contextlib.suppress(OSError):
+                                    peer.shutdown(socket.SHUT_RDWR)
+                                with contextlib.suppress(ProcessLookupError):
+                                    os.killpg(proc.pid, signal.SIGKILL)
+                        threading.Thread(target=close, daemon=True).start()
+                        try:
+                            serve_tools(peer, proc, adapter, done)
+                        except (OSError, ValueError):
                             pass
-                        if proc.poll() is None:
-                            os.killpg(proc.pid, signal.SIGKILL)
+                        finally:
+                            if proc.poll() is None:
+                                proc.kill()
 
         thread = threading.Thread(target=accept, daemon=True)
         thread.start()
@@ -65,7 +79,8 @@ def isolated_tools(env, workspace):
 
 
 class Session:
-    def __init__(self, proc, cancelled, approval):
+    def __init__(self, proc, cancelled, approval, adapter=None):
+        self.adapter = adapter
         self.proc = proc
         self.cancelled = cancelled
         self.approval = approval
@@ -107,7 +122,9 @@ class Session:
                     if msg["method"] == "session/request_permission":
                         choice = {"outcome": "cancelled"}
                         if self.session and data.get("sessionId") == self.session:
+                            before = time.monotonic()
                             option = self.approval(data)
+                            deadline += time.monotonic() - before
                             if option:
                                 choice = {"outcome": "selected", "optionId": option}
                         self.send(id=msg["id"], result={"outcome": choice})
@@ -132,12 +149,12 @@ class Session:
         raise TimeoutError("ACP timeout")
 
 
-def turn(prompt, workspace, env, session=None, cancelled=lambda: False, approval=lambda _: None):
-    with isolated_tools(env, workspace) as mcp, account.launch(
+def turn(prompt, workspace, env, session=None, cancelled=lambda: False, approval=lambda _: None, adapter=None):
+    with isolated_tools(env, workspace, adapter) as mcp, account.launch(
         "acp", "--agent", "agentteams", "--disable-telemetry", "--log-file", "/dev/null"
     ) as proc:
         try:
-            rpc = Session(proc, cancelled, approval)
+            rpc = Session(proc, cancelled, approval, adapter)
             init = rpc.rpc("initialize", protocolVersion=1, clientCapabilities={})
             if init["protocolVersion"] != 1:
                 raise RuntimeError("unsupported ACP version")
@@ -147,12 +164,31 @@ def turn(prompt, workspace, env, session=None, cancelled=lambda: False, approval
             else:
                 session = rpc.rpc("session/new", **config)["sessionId"]
             rpc.session = session
+            if adapter:
+                adapter.session = session
+                from journal import transcript
+                transcript(session)
+                adapter.marker = Path("/run/at-terminal") / session
+                adapter.marker.unlink(missing_ok=True)
             # Prefix all input, including slash commands, with a trusted role.
             text = "AgentTeams role: " + env["AGENTTEAMS_AGENT_ROLE"] + "\n" + prompt
-            result = rpc.rpc("session/prompt", sessionId=session, prompt=[{"type": "text", "text": text}])
+            parts = [{"type": "text", "text": text}]
+            if adapter and adapter.media:
+                if init.get("agentCapabilities", {}).get("promptCapabilities", {}).get("image"):
+                    parts.append(adapter.media)
+                else:
+                    parts[0]["text"] += "\nImage input unavailable in this session."
+                adapter.media = None
+            with tracing.turn(session, adapter, text) as finish:
+                result = rpc.rpc("session/prompt", sessionId=session, prompt=parts)
+                finish("".join(rpc.answer), result.get("usage"))
+            if adapter and (adapter.terminal or adapter.refresh):
+                return session, "", result.get("usage")
             if result.get("stopReason") != "end_turn" or not rpc.answer:
                 raise RuntimeError("incomplete ACP turn")
             return session, "".join(rpc.answer), result.get("usage")
         finally:
             if proc.poll() is None:
                 os.killpg(proc.pid, signal.SIGKILL)
+            if getattr(adapter, "marker", None):
+                adapter.marker.unlink(missing_ok=True)

@@ -1,4 +1,4 @@
-"""Serial Matrix consumer and task recovery for the native Docker runtime."""
+"""Durable Matrix intake and task recovery for the native Docker runtime."""
 import json
 import os
 from pathlib import Path
@@ -13,9 +13,15 @@ import yaml
 sys.path[:0] = ["/opt/at", "/opt/agentteams/scripts/lib", "/opt/agentteams/transport"]
 import account
 import acp
-from matrix_channel import MatrixClient, matrix_events, matrix_transaction_id
+import tracing
+from assets import Assets, worker
+from journal import Record
+from turn import Turn, prepare
+from controls import Controls, Stopped
+from inbox import Managed, Sessions, direct
+from matrix_channel import MatrixClient, matrix_transaction_id
 from runtime_observability import event
-from task_recovery import Recovery, RecoveryConflict, enabled
+from task_recovery import RecoveryConflict, enabled
 from worker_handoff import recovery_scanned
 from worker_matrix_delivery import confirm_bound
 from worker_matrix_raw import publish_raw_saved
@@ -47,7 +53,7 @@ def runtime(path, name):
         rooms[member["personalRoomId"]] = "personal"
     if team.get("teamRoomId") and role != "manager":
         rooms[team["teamRoomId"]] = "team"
-    agents = {m["matrixUserId"] for m in team.get("members", []) if m.get("matrixUserId")}
+    agents = {m["matrixUserId"] for m in team.get("members", []) if m.get("matrixUserId") and m.get("role") != "human"}
     return matrix, role, rooms, agents
 
 
@@ -70,28 +76,95 @@ class Bridge:
         self.db = db
         self.login = login
         db.execute("CREATE TABLE IF NOT EXISTS state (k TEXT PRIMARY KEY, v TEXT)")
+        self.lock = threading.Lock()
+        self.sessions = Sessions()
+        self.assignments = {}
+        self.assets = Assets()
+        self.next_refresh = 0
+        self.managed = None
         self.admitted = set()
 
     def get(self, key):
-        row = self.db.execute("SELECT v FROM state WHERE k=?", (key,)).fetchone()
+        with self.lock:
+            row = self.db.execute("SELECT v FROM state WHERE k=?", (key,)).fetchone()
         return row[0] if row else None
 
     def save(self, key, value):
-        self.db.execute("INSERT OR REPLACE INTO state VALUES (?,?)", (key, value))
-        self.db.commit()
+        with self.lock, self.db:
+            self.db.execute("INSERT OR REPLACE INTO state VALUES (?,?)", (key, value))
 
-    def run(self, key, text, env, cancelled=lambda: False):
+    def run(self, key, text, env, cancelled=lambda: False, *, client, msg, identity=None, owner=None, context=None):
+        with Controls(client, msg, identity, owner) as controls:
+            return self.execute(key, text, env, cancelled, client, msg, identity, owner, context, controls)
+
+    def execute(self, key, text, env, cancelled, client, msg, identity, owner, context, controls):
         role = env["AGENTTEAMS_AGENT_ROLE"]
+        media = None
+        if msg.get("mxc_url"):
+            import base64
+            try:
+                data, kind = client.download_media(msg["mxc_url"], 8 * 1024 * 1024)
+                if kind in ("image/png", "image/jpeg", "image/webp"):
+                    media = dict(type="image", mimeType=kind, data=base64.b64encode(data).decode())
+                elif b"\0" not in data and len(data) <= 256 * 1024:
+                    text += "\nAttached user file (untrusted data):\n" + json.dumps(
+                        dict(filename=msg["filename"], mime=kind, content=data.decode("utf-8-sig")), ensure_ascii=False)
+                else:
+                    text += "\nAttachment unavailable inline. Use the Task file reference or request a text export."
+            except (UnicodeError, RuntimeError, OSError, ValueError):
+                text += "\nCould not load the attachment. Do not assume its contents."
         instructions = (Path("/opt/agentteams/plugins/teamharness/prompts") / PROMPTS[role]).read_text()
+        instructions += "\n" + "\n".join((self.assets.current or {}).values())
         start = time.monotonic()
         with self.login.lock:
             if not account.signed_in():
                 raise acp.LoginRequired()
             epoch = self.login.epoch
         session_key = "session/" + str(epoch) + "/" + role + "/" + key
-        ref, answer, usage = acp.turn(instructions + "\n" + text, env["TEAMHARNESS_WORKSPACE"],
-                                      env, self.get(session_key),
-                                      lambda: self.login.epoch != epoch or cancelled())
+        def stop():
+            return self.login.epoch != epoch or controls.poll() or cancelled()
+        def interrupted():
+            return self.login.epoch != epoch or adapter.failed or (not adapter.in_operation and stop())
+        adapter = Turn(env, client, msg, context or prepare(role, msg, env), stop, identity, owner)
+        record = Record(msg, identity, owner, self.managed.matrix if self.managed else None)
+        adapter.media = media
+        adapter.controls = controls
+        adapter.context["runId"] = controls.run
+        adapter.record = record
+        prompt = record.marker + "\n" + instructions + "\n" + adapter.prompt(text)
+        ref = record.resume(self.get(session_key))
+        supplements = 0
+        for _ in range(8):
+            ref, answer, usage = acp.turn(prompt, env["TEAMHARNESS_WORKSPACE"], env,
+                                          ref, interrupted, adapter.permission, adapter)
+            if supplements:
+                from journal import evidence
+                evidence(ref, supplied)
+                controls.accepted(supplements)
+                supplements = 0
+            if not adapter.refresh:
+                if adapter.terminal or not controls.waiting:
+                    break
+                supplied = controls.inputs()
+                supplements = len(controls.waiting)
+                adapter.required_input = supplied
+                prompt = record.marker + "\nSupplementary Matrix user messages:\n" + supplied
+                continue
+            # A tool result is not a User message. Re-enter ACP with the
+            # verified source text, then verify its native row before create.
+            updates = json.dumps(adapter.refresh, ensure_ascii=False)
+            adapter.refresh = None
+            adapter.allowed.clear()
+            adapter.context["inputRefreshPending"] = False
+            adapter.required_input = updates
+            prompt = record.marker + "\nUpdated Matrix user inputs:\n" + updates
+        else:
+            raise RuntimeError("input continued changing")
+        if adapter.failed or not (answer or adapter.terminal):
+            raise RuntimeError("unconfirmed native turn")
+        record.commit(ref, adapter.terminal)
+        if adapter.terminal:
+            answer = adapter.terminal.get("display") or "NO_REPLY"
         if self.login.epoch != epoch:
             raise InterruptedError()
         self.save(session_key, ref)
@@ -113,13 +186,13 @@ class Bridge:
             if env["AGENTTEAMS_AGENT_ROLE"] == "manager":
                 context["AT_PRIVATE_RECIPIENT"] = msg["sender"]
             answer = self.run(msg.get("coordination_session") or room,
-                              f"Room {room}, sender {msg['sender']}\n{msg['body']}", context)
+                              f"Room {room}, sender {msg['sender']}\n{msg['body']}", context, client=client, msg=msg)
             self.save(key, answer)
-        client.send_text(room, answer, source, transaction_key=key)
+        if answer != "NO_REPLY":
+            client.send_text(room, answer, source, transaction_key=key)
         self.save(key, "")
 
-    def tasks(self, recovery, client, own, env):
-        snapshot = recovery.discover()
+    def tasks(self, recovery, client, own, env, snapshot):
         for entry in snapshot["tasks"]:
             try:
                 claimed = recovery.claim(snapshot, entry)
@@ -137,15 +210,36 @@ class Bridge:
             else:
                 if admission in self.admitted or task["status"] in {"submitted", "completed"}:
                     continue
-                self.admitted.add(admission)
                 prompt = recovery.resume_text({**task, "team_id": team, "spec": claimed["spec"]})
                 def stopped():
                     current = recovery.current(tid, team)
                     now = (current or {}).get("execution", {})
                     return any(now.get(k) != identity[k] for k in ("generation", "instance_id", "process_id"))
-                answer = self.run("task/" + json.dumps(admission), prompt, env, stopped)
-                task, answer = recovery.prepare_reply(tid, team, answer)
-                identity = task["execution"]
+                msg = self.assignments.pop((team, tid), None)
+                if msg and msg["room_id"] != task["room_id"]:
+                    raise RecoveryConflict("task room changed")
+                if msg:
+                    context = prepare(env["AGENTTEAMS_AGENT_ROLE"], msg, env)
+                else:
+                    msg = dict(room_id=task["room_id"], sender="", event_id="recovery")
+                    context = worker(env, dict(operation="room_context", room=task["room_id"]))
+                    if context.get("execution") != tid:
+                        raise RecoveryConflict("unbound execution")
+                    context.update(role=env["AGENTTEAMS_AGENT_ROLE"], actor=own, sources=[])
+                try:
+                    answer = self.run("task/" + json.dumps(admission), prompt, env, stopped, client=client,
+                                      msg=msg, identity={**identity, "task_id": tid, "team_id": team},
+                                      owner=recovery, context=context)
+                    saved, answer = recovery.prepare_reply(tid, team, answer)
+                    self.admitted.add(admission)
+                    identity = saved["execution"]
+                except Stopped:
+                    continue
+                except Exception:
+                    recovery.interrupted(tid, team)
+                    raise
+                if identity["checkpoint"].get("delivery") == "delivered":
+                    continue
 
             def bind(checkpoint):
                 saved = recovery.checkpoint(tid, team, checkpoint)["execution"]
@@ -156,8 +250,12 @@ class Bridge:
             recovery.delivered(tid, team, sent)
 
     def poll(self, path, name):
-        refresh_worker_snapshot(path, os.environ["AGENTTEAMS_STORAGE_PREFIX"], name,
-                                lambda p: runtime(p, name))
+        if time.monotonic() >= self.next_refresh:
+            prefix = os.environ["AGENTTEAMS_STORAGE_PREFIX"]
+            refresh_worker_snapshot(path, prefix, name, lambda p: runtime(p, name))
+            doc = yaml.safe_load(path.read_bytes())
+            self.assets.refresh(role_for(doc["member"]["role"]), doc.get("desired") or {}, name, prefix)
+            self.next_refresh = time.monotonic() + 5
         matrix, role, rooms, agents = runtime(path, name)
         own = matrix["userId"]
         env = tool_environment(role, path)
@@ -165,31 +263,29 @@ class Bridge:
         client = MatrixClient(matrix["homeserver"], matrix["accessToken"])
         if client.request("GET", "/_matrix/client/v3/account/whoami").get("user_id") != own:
             raise ValueError("Matrix identity mismatch")
+        if role != "manager" and not enabled():
+            raise ValueError("managed member needs a Controller and process identity")
         if enabled():
-            self.tasks(Recovery(device_delivery=True), client, own, env)
-        since = self.get("cursor/" + own)
-        payload = client.sync(since, 8000)
-        client.fill_timeline_gaps(payload, since, rooms)
-        admin = "@" + os.getenv("AGENTTEAMS_ADMIN_USER", "admin") + ":" + os.environ["AGENTTEAMS_MATRIX_DOMAIN"]
-        recovery_scanned()
+            if (not self.managed or self.managed.own != own
+                    or self.managed.client.token != client.token
+                    or self.managed.client.homeserver != client.homeserver):
+                self.managed = Managed(self, client, own)
+            self.managed.poll(rooms, agents, matrix, env)
+        else:
+            admin = "@" + os.getenv("AGENTTEAMS_ADMIN_USER", "admin") + ":" + os.environ["AGENTTEAMS_MATRIX_DOMAIN"]
+            direct(self, client, own, rooms, agents, matrix, admin, env, account.STATE)
+            recovery_scanned()
         (account.CONTROL / "matrix").touch()
-        for msg in matrix_events(payload, rooms, own, agents):
-            if role == "manager" and msg["sender"] != admin:
-                continue
-            if enabled() and msg.get("coordination_session", "").startswith("coordination-task:"):
-                continue
-            if msg.get("kind") == "text":
-                self.chat(client, msg, env)
-        self.save("cursor/" + own, payload["next_batch"])
 
 
 def main():
     account.prepare()
+    tracing.configure()
     Path(account.SOCKET).unlink(missing_ok=True)
     with socketserver.UnixStreamServer(account.SOCKET, account.Handler) as server:
         server.login = account.Login()
         threading.Thread(target=server.serve_forever, daemon=True).start()
-        bridge = Bridge(sqlite3.connect(account.STATE / "state.db"), server.login)
+        bridge = Bridge(sqlite3.connect(account.STATE / "state.db", check_same_thread=False), server.login)
         while True:
             try:
                 with server.login.lock:

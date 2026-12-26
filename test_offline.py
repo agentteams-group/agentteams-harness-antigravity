@@ -10,8 +10,13 @@ import unittest
 from unittest.mock import Mock, patch
 
 import account
-import acp
 import bridge
+import assets
+import journal
+import remote
+import workspace
+import tracing
+from interactions import Interaction, APPROVAL, ANSWER, question_answers
 
 
 class Model(http.server.BaseHTTPRequestHandler):
@@ -23,6 +28,21 @@ class Model(http.server.BaseHTTPRequestHandler):
             self.seen.update(f["name"] for f in tool.get("functionDeclarations", []))
         msg = {"candidates": [{"content": {"role": "model", "parts": [{"text": "offline reply"}]},
                                "finishReason": "STOP"}]}
+        if body.get("tools"):
+            response = body["contents"][-1]["parts"][0].get("functionResponse")
+            if response:
+                if getattr(self.server, "task", False):
+                    self.server.after_terminal += 1
+                result = json.loads(response["response"].get("output", "{}"))
+                if result.get("tool") == "health" and result.get("ok") is True:
+                    self.server.confirmed += 1
+            elif not self.server.asked:
+                self.server.asked = True
+                msg["candidates"][0]["content"]["parts"] = [{"functionCall": {
+                    "name": "call_mcp_tool", "args": {"ServerName": "team", "ToolName": "health", "Arguments": {}}}}]
+                if getattr(self.server, "task", False):
+                    msg["candidates"][0]["content"]["parts"][0]["functionCall"]["args"].update(
+                        ToolName="task", Arguments=dict(action="create", title="Review", leader="lead"))
         streaming = "streamGenerateContent" in self.path
         data = json.dumps(msg)
         data = (("data: " + data + "\n\n") if streaming else data).encode()
@@ -73,11 +93,131 @@ class Native(unittest.TestCase):
             env = dict(PATH=os.environ["PATH"], HOME="/tmp", AGENTTEAMS_AGENT_ROLE=role,
                        AT_PRIVATE_RECIPIENT="@admin:test")
             out = subprocess.check_output(["/opt/venv/bin/python", "-I", "/opt/at/tools.py"],
-                input=b'{"id":1,"method":"tools/list"}\n', env=env, user=10302, group=10302, extra_groups=[])
+                input=b'{"method":"native/context","params":{}}\n{"id":1,"method":"tools/list"}\n', env=env, user=10302, group=10302, extra_groups=[])
             tools = {tool["name"] for tool in json.loads(out)["result"]["tools"]}
             self.assertEqual("antigravity_member" in tools, role == "manager")
             self.assertEqual("message" in tools, role != "worker")
             self.assertIn("task", tools)
+
+    @staticmethod
+    def approver(client):
+        def sync(cursor, _timeout):
+            if cursor is None:
+                return {"next_batch": "before"}
+            card = client.send_content.call_args.args[1][APPROVAL]
+            decision = dict(kind="tool_approval", agent_id="@bot:test", confirmation_id=card["request_id"],
+                            context_id=card["context_id"], answer="approved")
+            def reply(sender, **changes):
+                return dict(type="m.room.message", event_id="$vote", sender=sender,
+                            content={ANSWER: dict(decision, **changes)})
+            events = [reply("@stranger:test", answer="rejected"),
+                      reply("@admin:test", context_id="stale", answer="rejected"),
+                      reply("@admin:test", agent_id="@other:test", answer="rejected"),
+                      reply("@admin:test")]
+            return {"next_batch": "after", "rooms": {"join": {
+                "!other:test": {"timeline": {"events": [reply("@admin:test", answer="rejected")]}},
+                "!one:test": {"timeline": {"events": events}}}}}
+        return sync
+
+    def test_controls(self):
+        client = Mock()
+        gate = Interaction(client, "!one:test", "@bot:test", "@admin:test", {}, "@admin:test")
+        client.sync.return_value = {"next_batch": "x"}
+        self.assertIsNone(gate.wait("id", lambda status: {"status": status}, lambda _: None, timeout=0))
+        self.assertEqual(client.send_content.call_args.args[1]["status"], "expired")
+        self.assertIsNone(gate.permission({"toolCall": {"name": "terminal"}}))
+        q = [{"id": "q", "options": [{"id": "a"}]}]
+        self.assertIsNone(question_answers({"responses": [{"id": "q", "selected": ["b"]}]}, q))
+        self.assertTrue(question_answers({"responses": [{"id": "q", "selected": ["a"]}]}, q))
+
+    def test_assets_and_workspace(self):
+        from tempfile import TemporaryDirectory
+        with TemporaryDirectory() as root:
+            cache = Path(root) / "cache"
+            def sync(prefix, name, skill, target):
+                target.mkdir(parents=True, exist_ok=True)
+                (target / "SKILL.md").write_text(prefix)
+            with patch.object(assets, "sync_skill_files", sync):
+                for prefix in ("first", "second"):
+                    loaded = assets.skills("worker", {"skills": ["custom"]}, "demo", prefix, cache)
+                    self.assertEqual(loaded["custom"], prefix)
+                    self.assertIn("task-execution", loaded)
+                    self.assertNotIn("resource-management", loaded)
+                self.assertNotIn("custom", assets.skills("worker", {}, "demo", "third", cache))
+            task = Path(root) / "tasks/owned"
+            out = task / "workspace"
+            context = dict(execution="owned", context=dict(taskDirectory=str(task),
+                           outputDirectory=str(out), scratchDirectory=str(task / "scratch")))
+            target = out / "test.txt"
+            workspace.invoke(context, "write_text", dict(path=str(target), text="hello"))
+            self.assertEqual(workspace.invoke(context, "read_text", dict(path=str(target))), "hello")
+            (out / "escape").symlink_to(account.ROOT)
+            for path in [out / "escape/canary", out / "../input", task / "inputs/doc", "/proc/1/environ"]:
+                with self.assertRaises(ValueError):
+                    workspace.invoke(context, "write_text", dict(path=str(path), text="bad"))
+
+    def test_manager_inbox(self):
+        import inbox
+        from tempfile import TemporaryDirectory
+        client = Mock()
+        room, admin, bot = "!direct:test", "@admin:test", "@bot:test"
+        raw = dict(room_id=room, event_id="$user", type="m.room.message",
+                   sender=admin, content=dict(msgtype="m.text", body="message"))
+        batch = dict(next_batch="after", rooms={"join": {room: {"timeline": {"events": [raw]}}}})
+        client.sync.return_value = batch
+        def request(method, path, *_):
+            if path.endswith("joined_members"):
+                return {"joined": {admin: {}, bot: {}}}
+            return raw
+        client.request.side_effect = request
+        b = bridge.Bridge(sqlite3.connect(":memory:", check_same_thread=False), account.Login())
+        b.chat = Mock()
+        with TemporaryDirectory() as root, patch.object(inbox, "require_unencrypted_room"):
+            with patch.object(inbox.Receipts, "start_direct", side_effect=OSError):
+                with self.assertRaises(OSError):
+                    inbox.direct(b, client, bot, {room: "personal"}, set(), {}, admin, {}, Path(root))
+                self.assertIsNone(b.get("cursor/" + bot))
+                b.chat.assert_not_called()
+            for _ in range(2):
+                inbox.direct(b, client, bot, {room: "personal"}, set(), {}, admin, {}, Path(root))
+                for thread in list(b.sessions.active.values()):
+                    thread.join(5)
+            self.assertEqual(b.get("cursor/" + bot), "after")
+            b.chat.assert_called_once()
+        b.db.close()
+
+    def test_remote(self):
+        url = "https://gateway.test"
+        binding = {"name": "git", "url": url + "/mcp-servers/git/mcp"}
+        session = remote.Remote(binding, url, "fixture")
+        with self.assertRaises(ValueError):
+            remote.Remote(dict(binding, url="https://untrusted.test/mcp-servers/git/mcp"), url, "fixture")
+        schema = dict(name="read", inputSchema={"type": "object"})
+        init = [dict(protocolVersion="2025-06-18"), None, dict(tools=[schema])]
+        result = dict(content=[dict(type="text", text="ok")], _meta={"confirmed": True})
+        with patch.object(session, "send", side_effect=[*init, remote.LostSession(), *init, result]) as send:
+            self.assertEqual(session.call({"tool": "read"}, None), dict(content=result["content"], isError=False))
+            self.assertEqual(send.call_count, 8)
+        with patch.object(session, "send", side_effect=TimeoutError) as send:
+            with self.assertRaises(TimeoutError):
+                session.call({"tool": "read"}, None)
+            send.assert_called_once()
+
+    def test_ask(self):
+        client = Mock()
+        client.request.return_value = {"joined": {"@admin:test": {}, "@bot:test": {}}}
+        gate = Interaction(client, "!one:test", "@bot:test", "@admin:test",
+                           {"member": {"personalRoomId": "!one:test"}}, "@admin:test")
+        def sync(cursor, _):
+            if not cursor:
+                return {"next_batch": "first"}
+            block = client.send_content.call_args.args[1]["org.agentteams.run"]["blocks"][0]
+            answer = dict(kind="ask_user", agent_id="@bot:test", confirmation_id=block["confirmation_id"],
+                          responses=[dict(id="q", selected=["1"])])
+            raw = dict(sender="@admin:test", event_id="$answer", type="m.room.message", content={ANSWER: answer})
+            return {"next_batch": "end", "rooms": {"join": {"!one:test": {"timeline": {"events": [raw]}}}}}
+        client.sync.side_effect = sync
+        self.assertEqual(gate.ask("Pick", ["A", "B"])["responses"][0]["selected"], ["1"])
 
     def test_real_acp(self):
         settings = account.ROOT / ".gemini/antigravity-cli/settings.json"
@@ -95,11 +235,44 @@ class Native(unittest.TestCase):
                     user=10301, group=10301, extra_groups=[], env=env, stdin=subprocess.PIPE,
                     stdout=subprocess.PIPE, start_new_session=True)
             with patch.object(account, "launch", launch), patch.object(account, "signed_in", return_value=True):
+                httpd.confirmed = 0
                 for role in bridge.PROMPTS:
+                    httpd.asked = False
                     env = dict(PATH=os.environ["PATH"], HOME="/tmp", AGENTTEAMS_AGENT_ROLE=role,
                                TEAMHARNESS_WORKSPACE="/tmp")
                     client = Mock()
-                    b = bridge.Bridge(sqlite3.connect(":memory:"), account.Login())
+                    config = Path("/tmp/approval.yaml")
+                    config.write_text("member: {personalRoomId: '!one:test'}\ndesired: {approvalMode: ask}")
+                    config.chmod(0o644)
+                    env.update(TEAMHARNESS_RUNTIME_CONFIG=str(config), AGENTTEAMS_MATRIX_DOMAIN="test",
+                               AGENTTEAMS_MATRIX_USER_ID="@bot:test")
+                    waiting, release, other = threading.Event(), threading.Event(), threading.Event()
+                    def sync(cursor, timeout):
+                        if cursor:
+                            waiting.set()
+                            if not release.wait(45):
+                                raise TimeoutError()
+                        return self.approver(client)(cursor, timeout)
+                    client.sync.side_effect = sync
+                    client.send_text.side_effect = lambda room, *a, **k: other.set() if room == "!two:test" else None
+                    client.request.return_value = {"joined": {"@admin:test": {}, "@bot:test": {}}}
+                    b = bridge.Bridge(sqlite3.connect(":memory:", check_same_thread=False), account.Login())
+                    def submit(i, room):
+                        msg = dict(room_id=room, event_id=f"${i}", sender="@admin:test", body="hello")
+                        return b.sessions.submit(("direct", room), b.chat, client, msg, env)
+                    try:
+                        self.assertTrue(submit(0, "!one:test"))
+                        self.assertTrue(waiting.wait(20))
+                        self.assertFalse(submit(2, "!one:test"))
+                        self.assertTrue(submit(1, "!two:test"))
+                        self.assertTrue(other.wait(20))
+                        self.assertEqual(client.send_text.call_count, 1)
+                    finally:
+                        release.set()
+                        for thread in list(b.sessions.active.values()):
+                            thread.join(20)
+                    self.assertFalse(b.sessions.active)
+                    self.assertEqual(client.send_text.call_count, 2)
                     for i, room in enumerate(["!one:test", "!two:test", "!one:test"]):
                         msg = dict(room_id=room, event_id=f"${i}", sender="@admin:test", body="hello")
                         b.chat(client, msg, env)
@@ -107,10 +280,63 @@ class Native(unittest.TestCase):
                         self.assertEqual(client.send_text.call_args.args[1], "offline reply")
                     self.assertEqual(client.send_text.call_count, 3)
                     self.assertEqual(b.db.execute("SELECT count(distinct v) FROM state WHERE k LIKE 'session/%'").fetchone()[0], 2)
+                    for (ref,) in b.db.execute("SELECT v FROM state WHERE k LIKE 'session/%'"):
+                        self.assertTrue(journal.digest(ref))
+                        with self.assertRaises(bridge.RecoveryConflict):
+                            journal.evidence(ref, "absent-source")
                     b.db.close()
+                    self.assertEqual([call.args[1][APPROVAL]["status"] for call in client.send_content.call_args_list
+                                      if APPROVAL in call.args[1]], ["pending", "approved"])
+                    blocks = [call.args[1]["org.agentteams.run"]["blocks"][0] for call in client.send_content.call_args_list
+                              if "org.agentteams.run" in call.args[1]]
+                    self.assertEqual([b["status"] for b in blocks], ["running", "succeeded"])
+                self.assertEqual(httpd.confirmed, 3)
+                httpd.asked, httpd.task, httpd.after_terminal = False, True, 0
+                # Substitute only the Controller command in this disposable test.
+                # Verify trusted binding through the real public Task protocol.
+                fake = Path("/tmp/bin/agt")
+                fake.parent.mkdir()
+                fake.parent.chmod(0o755)
+                fixture = dict(ok=True, sourceEventId="$create",
+                               task=dict(id="main-1", title="Review", kind="main", status="planned", roomId="!task:test"),
+                               notification=dict(recipient="lead", status="queued", eventId="notice"))
+                fake.write_text("#!/bin/sh\nset -eu\ntest \"$AGENTTEAMS_ORIGIN_EVENT_ID\" = '$create'\n"
+                                "test \"$AGENTTEAMS_REQUESTER_USER_ID\" = '@admin:test'\n"
+                                "echo '" + json.dumps(fixture) + "'\n")
+                fake.chmod(0o755)
+                env.update(AGENTTEAMS_AGENT_ROLE="team_leader", PATH="/tmp/bin:" + os.environ["PATH"])
+                b = bridge.Bridge(sqlite3.connect(":memory:"), account.Login())
+                msg = dict(room_id="!one:test", event_id="$create", sender="@admin:test", body="Review")
+                b.chat(client, msg, env)
+                self.assertIn("main-1", client.send_text.call_args.args[1])
+                self.assertEqual(httpd.after_terminal, 0)
+                b.db.close()
             httpd.shutdown()
         self.assertIn("call_mcp_tool", Model.seen)
         self.assertFalse(Model.seen - {"manage_task", "list_resources", "read_resource", "call_mcp_tool"})
+
+
+    def test_trace(self):
+        with patch.dict(os.environ, AGENTTEAMS_OTEL_ENABLED="true", AGENTTEAMS_OTEL_CAPTURE_CONTENT="false",
+                        OTEL_EXPORTER_OTLP_ENDPOINT="http://127.0.0.1:1"):
+            import sys
+            sys.path.insert(0, "/opt/agentteams/scripts/lib/telemetry")
+            import at_telemetry
+            from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+            from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+            sink = InMemorySpanExporter()
+            provider = at_telemetry.configure(local_only=True)
+            provider.add_span_processor(SimpleSpanProcessor(sink))
+            tracing.configure()
+            adapter = Mock(metadata=dict(room_id="!test", task_id="t"), env=dict(AGENTTEAMS_AGENT_ROLE="worker"))
+            with tracing.turn("session", adapter, "hidden-prompt") as finish:
+                with tracing.tool(adapter, "health", "key", {}) as complete:
+                    complete(dict(content="hidden-output"))
+                finish("hidden-result", None)
+            tool, root = sink.get_finished_spans()
+            self.assertEqual(tool.parent.span_id, root.context.span_id)
+            self.assertEqual(root.attributes["agentteams.task.id"], "t")
+            self.assertNotIn("hidden-", str([dict(t.attributes) for t in [tool, root]]))
 
 
 if __name__ == "__main__":

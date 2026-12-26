@@ -53,7 +53,17 @@ def prepare():
         raise RuntimeError("untrusted agent")
     agent.write_bytes(Path("/opt/at/at.md").read_bytes())
     agent.chmod(0o444)
-    if set(root.rglob("*")) != {agent.parent.parent, agent.parent, agent}:
+    hooks = root / ".agents/hooks.json"
+    if hooks.is_symlink() or (hooks.exists() and hooks.stat().st_uid):
+        raise RuntimeError("untrusted hooks")
+    hooks.write_text(json.dumps({"agentteams": {"PreInvocation": [
+        {"type": "command", "command": "/opt/venv/bin/python -I /opt/at/before_model.py"}]}}))
+    hooks.chmod(0o444)
+    marker = Path("/run/at-terminal")
+    marker.mkdir(exist_ok=True)
+    os.chown(marker, 0, LOGIN_UID)
+    marker.chmod(0o710)
+    if set(root.rglob("*")) != {agent.parent.parent, agent.parent, agent, hooks}:
         raise RuntimeError("untrusted native working directory")
     for uid in (TOOL_UID, LOGIN_UID):
         # The tool identity cannot traverse the login mount or control socket.

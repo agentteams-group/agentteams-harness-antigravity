@@ -37,7 +37,9 @@ is per member. No public callback listener is required.
   Removing a member does not delete the detached volume. Review retention
   separately and revoke the account before removal.
 * A fixed agent profile excludes default tools. Native file and terminal
-  requests and interactive permission prompts are denied. The only MCP
+  requests are denied. ACP approvals authorize one exact tool and argument
+  set. Assigned HTTP MCP services use the member consumer token only at
+  the configured gateway. Google credentials never enter that transport. The only MCP
   transport is a fixed relay to the TeamHarness process running as UID 10302
   with no new privileges. This process has member service credentials, never
   the CLI home, authorization code or control socket.
@@ -46,10 +48,24 @@ is per member. No public callback listener is required.
   network-disabled container. It cannot establish Google account eligibility,
   real usage, or a successful live collaboration.
 
-## Current limits
+## Runtime behavior
 
-Only text turns and the primary administrator's private Manager room are
-supported by this adapter. Additional Manager rooms, interactive approval
-routing, arbitrary shell execution, full artifact delivery, and cold-start
-installation still need integration work. Verify live sign-in, revocation,
-runtime handoff and a complete team task before deployment.
+The Controller stores member configuration in AgentFS. The adapter reloads
+Matrix policy, assigned skills and MCP bindings every five seconds. Each
+turn uses the official CLI default model and a role-filtered TeamHarness
+catalog. Select an assigned HTTP MCP service with `remote_<name>` and
+empty arguments to discover its available tools. Only the configured
+gateway origin and matching server path are accepted.
+
+Matrix intake uses independent room sessions, durable input identities,
+device-bound Worker delivery and the common Task recovery APIs. In a
+verified private Manager room, request a sign-in card for the target member.
+Authorization must be completed in Dashboard. Never paste codes into chat.
+A first Manager without a usable account must be authorized in Dashboard.
+The private volume is scoped to one member UID and stays on this Docker host.
+
+See [admission evidence](ADMISSION.md) before deploying. The adapter does
+not support encrypted Matrix rooms, arbitrary shell tools or a standalone
+model health probe. Account health stays unknown until live eligibility and
+model behavior are verified. Installing a fresh stack still requires an
+operator-provided image.
