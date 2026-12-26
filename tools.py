@@ -18,16 +18,36 @@ def manage(args):
     name = args.get("name", "")
     if not re.fullmatch("[a-z][a-z0-9-]{0,62}", name):
         raise ValueError()
-    if args.get("action") == "create_worker":
-        cmd = ["create", "worker", "--runtime", "antigravity", "--name", name]
-    elif args.get("action") in ("authorize_worker", "authorize_manager"):
-        provider = "antigravity-" + args["action"].split("_")[1]
+    action = args.get("action", "")
+    op, _, role = action.partition("_")
+    if role not in ("manager", "worker"):
+        raise ValueError()
+    provider = "antigravity-" + role
+    if op in ("create", "update"):
+        cmd = [op, role, "--name", name]
+        if op == "create":
+            cmd.extend(["--runtime", "antigravity"])
+        if op == "update" and not {"nativeModel", "nativeEffort"}.intersection(args):
+            raise ValueError()
+        for field, flag in (("nativeModel", "--native-model"), ("nativeEffort", "--native-effort")):
+            if field in args:
+                value = args[field]
+                if not isinstance(value, str) or (value and not re.fullmatch("[a-z0-9][a-z0-9._-]{0,95}", value)):
+                    raise ValueError()
+                cmd.append(flag + "=" + value)
+    elif op == "models":
+        cmd = ["gateway", "native-models", provider, name]
+    elif op == "authorize":
         cmd = ["gateway", "secure-input", provider, name, "--recipient", os.environ["AT_PRIVATE_RECIPIENT"]]
     else:
         raise ValueError()
-    result = subprocess.run(["/usr/local/bin/agt", *cmd], capture_output=True, timeout=30, check=True)
-    if cmd[0] == "create":
-        return "Worker created. Request a private authorization card."
+    result = subprocess.run(["/usr/local/bin/agt", *cmd], capture_output=True, timeout=50, check=True)
+    if op == "create":
+        return "Member created. Request a private authorization card."
+    if op == "update":
+        return "Member preferences updated. Changes apply on the next turn after config sync."
+    if op == "models":
+        return json.dumps(json.loads(result.stdout))
     marker = result.stdout.decode().strip()
     if not re.fullmatch(r"\[secure_input:[0-9a-f]{32}\]", marker):
         raise ValueError()
@@ -40,10 +60,13 @@ if os.getenv("AGENTTEAMS_AGENT_ROLE") == "manager" and os.getenv("AT_PRIVATE_REC
     def tools():
         return original_list() + [{
             "name": "antigravity_member",
-            "description": "Create a requested worker or request sign-in. Reply only with the returned card marker.",
+            "description": "Create, configure or authorize Antigravity members. Leader uses worker. List models for a signed-in member. For authorization reply only with the returned card marker.",
             "inputSchema": {"type": "object", "required": ["action", "name"], "properties": {
-                "action": {"enum": ["create_worker", "authorize_worker", "authorize_manager"], "type": "string"},
-                "name": {"type": "string"}}}}]
+                "action": {"enum": [op + "_" + role for op in ("create", "update", "models", "authorize") for role in ("worker", "manager")], "type": "string"},
+                "name": {"type": "string"},
+                "nativeModel": {"type": "string", "description": "Base model ID without thinking suffix. Omit to preserve, empty resets."},
+                "nativeEffort": {"type": "string", "enum": ["", "low", "medium", "high", "xhigh"],
+                                 "description": "Omit to preserve, empty resets to account default."}}}}]
 
     def call(name, arguments=None, **kwargs):
         if name != "antigravity_member":
@@ -135,4 +158,5 @@ def catalog(base_tools, context, remotes):
     return tools
 
 
-raise SystemExit(main())
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -180,6 +180,66 @@ class Session:
         raise PromptTimeout("ACP timeout")
 
 
+class SelectionUnavailable(RuntimeError):
+    """A requested account choice must never silently fall back."""
+
+
+def model_catalog(result):
+    """Expose only model identifiers, public labels and supported effort levels."""
+    options = next((opt for opt in result.get("configOptions", []) if opt.get("id") == "model"), {})
+    variants = {entry.get("modelId") for entry in result.get("models", {}).get("availableModels", [])}
+    models = []
+    for item in options.get("options", []):
+        name, key = item.get("name"), item.get("value")
+        if not isinstance(key, str) or not re.fullmatch("[a-z0-9][a-z0-9._-]{0,95}", key):
+            continue
+        levels = [level for level in ("low", "medium", "high", "xhigh") if key + "-" + level in variants]
+        if key in variants or levels:
+            label = name if isinstance(name, str) and name.isprintable() and len(name) <= 96 else key
+            models.append({"id": key, "name": label, "efforts": levels})
+    return models
+
+
+def available_models():
+    # Never query a real conversation, attach member tools, or send a prompt.
+    with account.launch("acp", "--agent", "agentteams", "--disable-telemetry", "--log-file", "/dev/null") as proc:
+        try:
+            rpc = Session(proc, lambda: False, lambda _: None)
+            rpc.rpc("initialize", protocolVersion=1, clientCapabilities={})
+            return model_catalog(rpc.rpc("session/new", cwd="/opt/at/empty", mcpServers=[]))
+        finally:
+            if proc.poll() is None:
+                os.killpg(proc.pid, signal.SIGKILL)
+
+
+def apply_selection(rpc, result, model, effort):
+    if not model and not effort:
+        return
+    # ACP recalculates the thinking menu when the model changes. Use the
+    # returned menu, never concatenate an assumed model and level.
+    def menu(response):
+        return {item["id"]: item for item in response.get("configOptions", [])}
+
+    options = menu(result)
+    expected = model or options.get("model", {}).get("currentValue")
+    for key, value in (("model", model), ("thought_level", effort)):
+        if not value:
+            continue
+        choices = options.get(key, {}).get("options", [])
+        if not any(item.get("value") == value for item in choices):
+            raise SelectionUnavailable()
+        try:
+            changed = rpc.rpc("session/set_config_option", sessionId=rpc.session, configId=key, value=value)
+        except (LoginRequired, QuotaExhausted, TransportClosed, PromptTimeout):
+            raise
+        except RuntimeError as error:
+            raise SelectionUnavailable() from error
+        options = menu(changed)
+        if (options.get(key, {}).get("currentValue") != value or not expected
+                or options.get("model", {}).get("currentValue") != expected):
+            raise SelectionUnavailable()
+
+
 def turn(prompt, workspace, env, session=None, cancelled=lambda: False, approval=lambda _: None, adapter=None):
     with isolated_tools(env, workspace, adapter) as mcp, account.launch(
         "acp", "--agent", "agentteams", "--disable-telemetry", "--log-file", "/dev/null"
@@ -191,10 +251,12 @@ def turn(prompt, workspace, env, session=None, cancelled=lambda: False, approval
                 raise RuntimeError("unsupported ACP version")
             config = dict(cwd="/opt/at/empty", mcpServers=[mcp])
             if session:
-                rpc.rpc("session/load", sessionId=session, **config)
+                setup = rpc.rpc("session/load", sessionId=session, **config)
             else:
-                session = rpc.rpc("session/new", **config)["sessionId"]
+                setup = rpc.rpc("session/new", **config)
+                session = setup["sessionId"]
             rpc.session = session
+            apply_selection(rpc, setup, getattr(adapter, "native_model", ""), getattr(adapter, "native_effort", ""))
             if adapter:
                 adapter.session = session
                 from journal import transcript

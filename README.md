@@ -58,8 +58,13 @@ is per member. No public callback listener is required.
 
 The Controller stores member configuration in AgentFS. The adapter reloads
 Matrix policy, assigned skills and MCP bindings every five seconds. Each
-turn uses the official CLI default model and a role-filtered TeamHarness
-catalog. Select an assigned HTTP MCP service with `remote_<name>` and
+turn follows the account by default and uses a role-filtered TeamHarness
+catalog. Set desired.nativeModel and/or desired.nativeEffort per Manager,
+Leader or Worker to override preferences. Empty or omitted preferences in
+the synchronized configuration follow the account. The adapter validates
+the selected model and thinking level through ACP on both new and resumed
+sessions before sending a prompt. Unsupported selections fail closed.
+The private account service lists models without sending a prompt. Select an assigned HTTP MCP service with `remote_<name>` and
 empty arguments to discover its available tools. Only the configured
 gateway origin and matching server path are accepted.
 
