@@ -1,4 +1,4 @@
-"""File tools for the assigned task. No shell, dotfiles or shared home access."""
+"""File tools for the assigned task. Project commands use a separate sandbox."""
 import hashlib
 import os
 from pathlib import Path
@@ -6,6 +6,8 @@ import re
 import stat
 import subprocess
 import tempfile
+
+import project_runner
 
 LIMIT = 256 * 1024
 
@@ -32,6 +34,8 @@ def schemas(context):
         inputSchema=dict(type="object", required=["script"], additionalProperties=False, properties={
             "script": {"type": "string"}, "inputs": {"type": "array", "items": {"type": "string"}},
             "output": {"type": "string"}})))
+    if project_runner.enabled(context):
+        tools.append(project_runner.schema())
     return tools
 
 
@@ -110,6 +114,8 @@ def prepared_input(context, value):
 
 
 def invoke(context, name, args):
+    if name == "execute_command":
+        return project_runner.run(context, args)
     if name == "run_python":
         return run_python(context, args)
     if name == "read_text":

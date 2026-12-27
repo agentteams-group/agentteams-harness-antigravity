@@ -47,7 +47,7 @@ def tool_preview(name, args, result, failed):
         # Keep the expanded path in the details and the filename in narrow cards.
         fields = progress_value(dict(fields, filePath=Path(fields["path"]).name[:160]))
     if isinstance(result, list):
-        if name in ("read_text", "write_text", "run_python") and len(result) == 1 and isinstance(result[0], dict):
+        if name in ("read_text", "write_text", "run_python", "execute_command") and len(result) == 1 and isinstance(result[0], dict):
             result = result[0].get("text", "")
         else:
             result = dict(content=result, isError=bool(failed))
@@ -248,7 +248,7 @@ class Controls:
                 if info:
                     block["file_activity"] = info
         if self.output:
-            self.files.observe(block, self.output, command=name == "run_python")
+            self.files.observe(block, self.output, command=name in ("run_python", "execute_command"))
         label = name
         if name == "task" and isinstance(args.get("action"), str):
             label += " · " + args["action"][:48]

@@ -108,6 +108,8 @@ def main():
             raise ValueError("tool outside this phase")
         if name in remotes:
             return remotes[name].call(arguments or {}, context.get("context", {}).get("scratchDirectory"))
+        if name == "execute_command":
+            return dict(isError=True, content=[dict(type="text", text="Project dispatch requires an approved turn")])
         if name in {"write_text", "read_text", "run_python"}:
             try:
                 text = workspace.invoke(context, name, arguments)

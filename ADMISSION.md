@@ -105,3 +105,14 @@ under the same Matrix actor. The retry fence delegates release of a closed
 transport to Core and permits one automatic release per task in this member
 store. The tests cover unknown effects, checkpoint service failure and
 duplicate discovery. A clean delivery alone is insufficient for this gate.
+
+### Optional Docker coding checks
+
+Run the isolated project CI on amd64 and arm64 with approved namespace
+settings. Verify policy gating, Git edits, hidden project files, a failing
+then passing build, output publication, recovery, timeout and access denial.
+Run the packaged offline suite with the coding Worker profile and an empty
+tools/project volume to exercise the actual MCP transport. Replace the
+container and verify the same member retains its tools and project. Verify
+a new member UID gets a separate volume. Confirm approval, denial, stop,
+file progress and the final patch in the task room before live admission.

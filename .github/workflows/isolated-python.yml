@@ -21,12 +21,32 @@ jobs:
         run: |
           docker build -t execution-test -f - . <<'EOF'
           FROM python:3.12-slim-bookworm
-          RUN apt-get update && apt-get install -y --no-install-recommends libseccomp2
+          RUN apt-get update && apt-get install -y --no-install-recommends libseccomp2 git util-linux bubblewrap bash
           RUN python -m venv /opt/venv && /opt/venv/bin/pip install python-pptx==1.0.2
           WORKDIR /opt/at
-          COPY workspace.py isolated_python.py test_execution.py ./
+          COPY workspace.py project_runner.py isolated_python.py test_execution.py test_project.py ./
           EOF
       - name: Verify isolation, recovery and binary delivery on native Linux
         run: |
           docker run --rm --network none --user 10302:10302 --cap-drop ALL \
             --security-opt no-new-privileges execution-test /opt/venv/bin/python -B test_execution.py -v
+      - name: Verify opt-in project execution under the scoped Docker profile
+        run: |
+          curl -fsSL --retry 3 https://raw.githubusercontent.com/moby/profiles/8c7b0d245fcc96dcb12ded02e1c2a976933cda90/seccomp/default.json -o default.json
+          echo '3320527d4568265ac97a077609b1bfd4cfd0d789eeb9239b7e094b1526675406  default.json' | sha256sum -c -
+          bash coding-seccomp.sh default.json > coding.json
+          opts=(--security-opt "seccomp=$PWD/coding.json")
+          if docker info --format '{{json .SecurityOptions}}' | grep -q apparmor; then
+            curl -fsSL --retry 3 https://raw.githubusercontent.com/agentscope-ai/AgentTeams/c13f8980f2ed17d45e5ff1f145cf71a06485ca8a/agentteams-controller/config/apparmor/agentteams-bwrap -o profile
+            echo 'e232afd4ea1cd2c8439bc2813c614f232de8fe8494625837d00d2a5b3f51a97f  profile' | sha256sum -c -
+            sudo apparmor_parser -a profile
+            trap 'sudo apparmor_parser -R profile' EXIT
+            opts+=(--security-opt apparmor=agentteams-bwrap)
+          fi
+          docker run --rm --network none --user 10302:10302 --cap-drop ALL \
+            "${opts[@]}" \
+            --tmpfs /opt/agent-data:uid=10302,gid=10302,mode=0700 execution-test \
+            bash -ec 'mkdir -p /opt/agent-data/tools/bin /opt/agent-data/projects; /opt/venv/bin/python -B test_project.py -v'
+      - name: Report profile denials
+        if: failure()
+        run: sudo journalctl -k -b --grep='apparmor="DENIED".*agentteams-bwrap' --no-pager | tail -30

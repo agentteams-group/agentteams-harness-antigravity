@@ -1115,6 +1115,36 @@ class Native(unittest.TestCase):
                     self.assertNotIn("roster", adapter.context)
             api.shutdown()
 
+    @unittest.skipUnless(os.getenv("AGENTTEAMS_AGY_PROJECT_EXEC") == "1", "requires the coding profile")
+    def test_project_tool_transport(self):
+        context = dict(role="worker", execution="demo", context=dict(
+            taskDirectory="/tmp/tasks/demo", outputDirectory="/tmp/tasks/demo/out"))
+        rows = [dict(method="native/context", params=context),
+                dict(jsonrpc="2.0", id=1, method="tools/list"),
+                dict(jsonrpc="2.0", id=2, method="tools/call",
+                     params=dict(name="execute_command", arguments=dict(command="git init -q && echo delivered")))]
+        proc = subprocess.run(["/opt/venv/bin/python", "-I", "/opt/at/tools.py"],
+                              user=account.TOOL_UID, group=account.TOOL_UID, extra_groups=[],
+                              env=dict(AGENTTEAMS_AGENT_ROLE="worker", AGENTTEAMS_AGY_PROJECT_EXEC="1"),
+                              input="".join(json.dumps(row) + "\n" for row in rows), capture_output=True,
+                              check=True, text=True, timeout=20)
+        listing, refused = map(json.loads, proc.stdout.splitlines())
+        self.assertEqual(sum(t["name"] == "execute_command" for t in listing["result"]["tools"]), 1)
+        self.assertTrue(refused.get("error") or refused.get("result", {}).get("isError"))
+        from turn import Turn
+        turn = Turn(dict(AGENTTEAMS_AGENT_ROLE="worker"), Mock(),
+                    dict(room_id="!room:test", sender="@user:test", event_id="$test"),
+                    context, lambda: False)
+        turn.controls = Mock()
+        with self.assertRaises(PermissionError):
+            turn.dispatch(rows[-1], Mock())
+        turn.allowed["once"] = dict(ServerName="team", ToolName="execute_command",
+                                    Arguments=rows[-1]["params"]["arguments"])
+        reply = turn.dispatch(rows[-1], Mock(side_effect=AssertionError("sent to ordinary MCP")))
+        self.assertIn("exited 0. delivered", reply["result"]["content"][0]["text"])
+        with self.assertRaises(PermissionError):
+            turn.dispatch(rows[-1], Mock())
+
     def test_real_acp(self):
         settings = account.ROOT / ".gemini/antigravity-cli/settings.json"
         settings.parent.mkdir(parents=True, exist_ok=True)

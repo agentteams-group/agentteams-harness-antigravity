@@ -7,7 +7,8 @@ RUN CGO_ENABLED=0 go build -o /out/agt ./cmd/agt && /out/agt time --help >/dev/n
 
 FROM python:3.12-slim-bookworm AS runtime
 ARG TARGETARCH
-RUN apt-get update && apt-get install -y --no-install-recommends curl ca-certificates util-linux jq bash libseccomp2 git \
+LABEL io.agentteams.harness.bwrap="1"
+RUN apt-get update && apt-get install -y --no-install-recommends curl ca-certificates util-linux jq bash libseccomp2 git bubblewrap \
     && rm -rf /var/lib/apt/lists/*
 RUN set -eu; case "$TARGETARCH" in \
     arm64) suffix=arm; arch=arm64; hash=4ccca64dd7eb8aafcc0513350f4d7f3b46c71c2a71751eca329a0c492b4c59fe627d9e741786dcba0fb02c70143747392eb1380573ce0629690868afee409265 ;; \
@@ -26,7 +27,7 @@ COPY --from=at /plugins/teamharness/ /opt/agentteams/plugins/teamharness/
 COPY --from=at /manager/agent/ /opt/agentteams/agent/
 COPY --from=at /LICENSE /usr/share/licenses/agentteams/LICENSE
 RUN chmod 755 /opt/agentteams/scripts/lib/mc-wrapper.sh && ln -sf /opt/agentteams/scripts/lib/mc-wrapper.sh /usr/local/bin/mc
-COPY isolated_python.py direct_run.py controls.py remote.py before_model.py tracing.py journal.py assets.py workspace.py inbox.py interactions.py turn.py account.py acp.py bridge.py relay.py tools.py at.md entrypoint.sh /opt/at/
+COPY project_runner.py isolated_python.py direct_run.py controls.py remote.py before_model.py tracing.py journal.py assets.py workspace.py inbox.py interactions.py turn.py account.py acp.py bridge.py relay.py tools.py at.md entrypoint.sh /opt/at/
 COPY --chmod=755 health.py /opt/agentteams/harness-health
 WORKDIR /opt/at
 ENTRYPOINT ["/opt/venv/bin/python", "-I", "/opt/agentteams/scripts/lib/runtime_supervisor.py", "--runtime", "antigravity", "--", "/bin/bash", "/opt/at/entrypoint.sh"]
