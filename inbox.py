@@ -6,6 +6,7 @@ from urllib.parse import quote
 from agentteams_receipts import Receipts, completed_turns
 from leader_room_input import is_leader_intake, managed_leader_room_input, quiet_leader_result, triage_prompt
 from matrix_channel import matrix_events, matrix_transaction_id
+from runtime_hitl import attention_answer
 from runtime_observability import event
 from task_coordination import include_task_rooms, requires_room_history
 from task_recovery import RecoveryConflict
@@ -70,13 +71,16 @@ def private_owner(client, room, own, manager):
             return owner
 
 
-def parse(room, raw, rooms, own, agents, transport, *, leader=False):
+def parse(room, raw, rooms, own, agents, transport, *, leader=False, intake=False):
     sender, content = raw.get("sender"), raw.get("content") or {}
     if not sender or (raw.get("unsigned") or {}).get("redacted_because"):
         return
-    if ("com.agentteams.answer" in content or "org.agentteams.approval" in content
+    if ("org.agentteams.approval" in content
             or "com.agentteams.control" in content or "m.new_content" in content
             or re.match(r"^(?:@\S+\s+)*[/]agentteams-approval\b", str(content.get("body", "")).strip())):
+        return
+    task_reply = "com.agentteams.answer" in content
+    if task_reply and (not intake or not attention_answer(content) or "org.agentteams.coordination" in content):
         return
     if "org.agentteams.coordination" in content:
         from task_coordination import notification, IgnoredNotification
@@ -97,6 +101,14 @@ def parse(room, raw, rooms, own, agents, transport, *, leader=False):
     policy = (transport.get("dm") or {}).get("policy") if direct else transport.get("groupPolicy")
     allowed = (transport.get("dm") or {}).get("allowFrom", []) if direct else transport.get("groupAllowFrom", [])
     if policy == "disabled" or (policy and policy != "open" and sender not in allowed and "*" not in allowed):
+        return
+    if task_reply:
+        # Only the durable task consumer owns attention replies. Never send
+        # them to the model or steal answers from native permission waiters.
+        answer = content["com.agentteams.answer"]
+        if (not direct and sender not in agents and answer.get("agent_id") in (None, own)
+                and answer.get("kind") in (None, "ask_user")):
+            return "context", None, None
         return
     if leader:
         return "message", None, dict(room_id=room, event_id=raw["event_id"], sender=sender,
@@ -137,7 +149,7 @@ class Managed:
     def classify(self, room, raw):
         if room in self.owners and raw.get("sender") not in (self.own, self.owners[room]):
             return
-        row = parse(room, raw, self.rooms, self.own, self.agents, self.transport)
+        row = parse(room, raw, self.rooms, self.own, self.agents, self.transport, intake=True)
         return row[:2] if row else None
 
     def leader_intake(self, room, raw):
