@@ -362,6 +362,27 @@ class Native(unittest.TestCase):
             self.assertEqual(block()["tool_name"], "teamharness.task")
             self.assertFalse(block()["result"]["isError"])
 
+    def test_workbench_reports_git_branches(self):
+        from tempfile import TemporaryDirectory
+        client = Mock()
+        client.send_content.return_value = "$original"
+        controls = bridge.Controls(client, dict(room_id="!room", event_id="$event"), None, None)
+        with TemporaryDirectory() as root:
+            def git(*args):
+                subprocess.run(["git", "-C", root, *args], check=True, capture_output=True)
+            git("init", "-b", "main")
+            git("-c", "user.email=test@example.invalid", "-c", "user.name=Test", "commit", "--allow-empty", "-m", "initial")
+            git("switch", "-c", "feat/login", "main")
+            controls.output = root
+            script = dict(script="demo.py")
+            controls.progress("run_python", "run", script, 200)
+            (Path(root) / "result.txt").write_text("done")
+            controls.progress("run_python", "run", script, 200, [dict(text="done")])
+            content = client.send_content.call_args.args[1]["m.new_content"]
+            info = content["org.agentteams.run"]["blocks"][0]["file_activity"]
+            self.assertEqual((info["path"], info["branch"], info["base_branch"]),
+                             ("result.txt", "feat/login", "main"))
+
     def test_preview_throttle_and_private_boundaries(self):
         client = Mock()
         client.send_content.side_effect = ["$one", "$two"]
