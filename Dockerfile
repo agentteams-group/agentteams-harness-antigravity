@@ -29,4 +29,5 @@ RUN chmod 755 /opt/agentteams/scripts/lib/mc-wrapper.sh && ln -sf /opt/agentteam
 COPY isolated_python.py direct_run.py controls.py remote.py before_model.py tracing.py journal.py assets.py workspace.py inbox.py interactions.py turn.py account.py acp.py bridge.py relay.py tools.py at.md entrypoint.sh /opt/at/
 COPY --chmod=755 health.py /opt/agentteams/harness-health
 WORKDIR /opt/at
+LABEL io.agentteams.harness.prompt-source="workspace-v1"
 ENTRYPOINT ["/opt/venv/bin/python", "-I", "/opt/agentteams/scripts/lib/runtime_supervisor.py", "--runtime", "antigravity", "--", "/bin/bash", "/opt/at/entrypoint.sh"]

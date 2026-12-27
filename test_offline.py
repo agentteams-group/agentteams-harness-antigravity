@@ -56,6 +56,20 @@ class Model(http.server.BaseHTTPRequestHandler):
         pass
 
 
+class WorkspacePrompt(unittest.TestCase):
+    def test_prompt_per_turn(self):
+        for role in bridge.PROMPTS:
+            with patch("bridge.workspace_prompt_record", return_value={}) as config:
+                builtin = bridge.role_instructions(role)
+                config.return_value = {"desired": {"promptSource": "workspace-v1"}}
+                with patch("bridge.workspace_prompt_for_turn", side_effect=["saved", "edited", OSError()]) as read:
+                    self.assertEqual(bridge.role_instructions(role), builtin + "\nsaved")
+                    read.assert_called_with(config.return_value, role)
+                    self.assertEqual(bridge.role_instructions(role), builtin + "\nedited")
+                    with self.assertRaises(OSError):
+                        bridge.role_instructions(role)
+
+
 class Coordination(unittest.TestCase):
     def test_phase_admission(self):
         import turn
