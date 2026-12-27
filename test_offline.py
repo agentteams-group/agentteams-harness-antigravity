@@ -57,6 +57,31 @@ class Model(http.server.BaseHTTPRequestHandler):
 
 
 class Coordination(unittest.TestCase):
+    def test_reporting_time_follows_admitted_sender_per_turn(self):
+        import turn
+        env = dict(AGENTTEAMS_AGENT_ROLE="worker", AGENTTEAMS_CONTROLLER_URL="http://fixture",
+                   TEAMHARNESS_WORKSPACE="/tmp")
+        msg = dict(room_id="!qa:test", sender="@human:test", event_id="$one")
+        with patch.object(turn.task_native, "invoke", return_value={"ok": True}), \
+                patch.object(turn, "worker", return_value=[]), patch.object(assets.subprocess, "run") as run:
+            for zone in ("Asia/Tokyo", "America/New_York"):
+                run.return_value.stdout = "instant = local (" + zone + ")\n"
+                prompt = turn.Turn(env, None, msg, {}, lambda: False).prompt("use @other:test")
+                self.assertIn(zone, prompt)
+                self.assertEqual(run.call_args.args[0][-5:], ["time", "--room", "!qa:test", "--sender", "@human:test"])
+                self.assertEqual(run.call_args.kwargs["user"], account.TOOL_UID)
+                msg["event_id"] = "$two"
+            self.assertEqual(run.call_count, 2)
+            run.return_value.stdout = "bad\nline (Asia/Tokyo)"
+            self.assertIn("UTC", turn.Turn(env, None, msg, {}, lambda: False).prompt("report"))
+            run.side_effect = subprocess.TimeoutExpired("agt", 5)
+            self.assertIn("UTC", turn.Turn(env, None, msg, {}, lambda: False).prompt("report"))
+            run.reset_mock()
+            for other in (dict(msg, event_id="synthetic"),
+                          dict(msg, _task_protocol_meta={"teamharness_coordination": {"id": "task"}})):
+                turn.Turn(env, None, other, {}, lambda: False).prompt("task")
+            run.assert_not_called()
+
     def test_phase_admission(self):
         import turn
         for kind in ("task_assigned", "task_persist", "assistant_digest",

@@ -1,5 +1,6 @@
 """Build immutable role and skill snapshots. Keep synchronized data outside CLI HOME."""
 import json
+import re
 from pathlib import Path
 import subprocess
 import threading
@@ -25,6 +26,24 @@ def skills(role, desired, name, prefix, cache):
         sync_skill_files(prefix, name, skill, target)
         selected[skill] = (target / "SKILL.md").read_text()
     return selected
+
+
+def reporting_time(env, room, sender):
+    """Resolve only the admitted Matrix sender, never an ID supplied by the model."""
+    try:
+        result = subprocess.run(
+            ["/usr/bin/setpriv", "--no-new-privs", "/usr/local/bin/agt", "time",
+             "--room", room, "--sender", sender],
+            user=account.TOOL_UID, group=account.TOOL_UID, extra_groups=[],
+            cwd=env["TEAMHARNESS_WORKSPACE"], env=env, capture_output=True, text=True,
+            stdin=subprocess.DEVNULL, check=True, timeout=5)
+        match = re.fullmatch(r"[^\r\n]+ \(([A-Za-z0-9_+./-]{1,128})\)\n?", result.stdout)
+        if match:
+            return ("Current sender's verified reporting timezone for this turn: "
+                    + match[1] + ". Use it unless explicitly asked for another zone. Include the zone.")
+    except (OSError, subprocess.SubprocessError, UnicodeError):
+        pass
+    return "Sender timezone lookup failed. Label times UTC unless an explicit zone was requested."
 
 
 def worker(env, payload):

@@ -3,7 +3,7 @@ FROM ${MC_IMAGE} AS mc
 FROM golang:1.26-alpine AS controller
 WORKDIR /build
 COPY --from=at /agentteams-controller/ ./
-RUN CGO_ENABLED=0 go build -o /out/agt ./cmd/agt
+RUN CGO_ENABLED=0 go build -o /out/agt ./cmd/agt && /out/agt time --help >/dev/null
 
 FROM python:3.12-slim-bookworm AS runtime
 ARG TARGETARCH
