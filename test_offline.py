@@ -159,6 +159,35 @@ class Native(unittest.TestCase):
             raise RuntimeError("expected offline disposable container")
         account.prepare()
 
+    def test_login_proxy_isolation(self):
+        with patch.dict(os.environ, {"AT_LOGIN_HTTPS_PROXY": "http://egress:8080",
+                                     "AT_LOGIN_NO_PROXY": "localhost,matrix",
+                                     "HTTP_PROXY": "http://unexpected"}, clear=True), patch("account.subprocess.Popen") as start:
+            for command in ("login", "acp"):
+                account.launch(command)
+                env = start.call_args.kwargs["env"]
+                self.assertEqual(env["HTTPS_PROXY"], "http://egress:8080")
+                self.assertEqual(env["NO_PROXY"], "localhost,matrix")
+                self.assertNotIn("HTTP_PROXY", env)
+            config = Path("/tmp/proxy-test.yaml")
+            config.touch()
+            tools = bridge.tool_environment("worker", config)
+            self.assertFalse(any(key.endswith("_PROXY") for key in tools))
+
+    def test_automatic_approval_current_member(self):
+        client = Mock()
+        config = Path("/tmp/current-approval.yaml")
+        config.write_text("member: {runtime: antigravity, runtimeName: dev}\ndesired: {approvalMode: allow}")
+        gate = Interaction(client, "!one:test", "@bot:test", "@admin:test",
+                           {"member": {"runtime": "antigravity", "runtimeName": "dev"}}, "@admin:test")
+        args = dict(ServerName="team", ToolName="read_text", Arguments={"path": "info.txt"})
+        call = dict(name="call_mcp_tool", toolCallId="unique", rawInput=args, args=args)
+        frame = dict(toolCall=call, options=[dict(kind="allow_once", optionId="yes")])
+        with patch.dict(os.environ, {"TEAMHARNESS_RUNTIME_CONFIG": str(config)}):
+            self.assertEqual(gate.permission(frame), "yes")
+            self.assertIsNone(gate.permission(frame))
+            client.send_content.assert_not_called()
+
     def test_verification_required(self):
         url = "https://accounts.google.com/v3/signin/example?request=ephemeral"
         self.assertEqual(account.login_failure(b"Verification required\n" + url.encode()),
@@ -303,6 +332,34 @@ class Native(unittest.TestCase):
         self.assertEqual(turn.claim("run_python", args["Arguments"]), "approved")
         with self.assertRaises(PermissionError):
             turn.claim("run_python", args["Arguments"])
+
+    def test_subagent_dispatch_progress(self):
+        import acp
+        import io
+        client = Mock()
+        client.send_content.side_effect = ["$first", "$end", "$failed"]
+        controls = bridge.Controls(client, dict(room_id="!one:test", event_id="$source"), None, None)
+        def frame(session, **update):
+            return dict(method="session/update", params=dict(sessionId=session, update=update))
+        start = dict(sessionUpdate="tool_call", toolCallId="one", name="invoke_subagent",
+                     rawInput=dict(Role="Reviewer", TypeName="review", Prompt="private prompt"), status="in_progress")
+        end = dict(sessionUpdate="tool_call_update", toolCallId="one", status="completed", rawOutput="private output")
+        rows = [frame("other", **start), frame("this", **dict(start, name="call_mcp_tool")),
+                frame("this", **start), frame("this", **end), frame("this", **end),
+                frame("this", **dict(start, toolCallId="two", status="failed")), dict(id=1, result={})]
+        proc = Mock(stdin=io.BytesIO(), stdout=io.BytesIO(b"".join(json.dumps(row).encode() + b"\n" for row in rows)))
+        adapter = Mock(controls=controls, terminal=False, refresh=False)
+        session = acp.Session(proc, lambda: False, Mock(), adapter)
+        session.session = "this"
+        session.rpc("session/prompt")
+        packets = [call.args[1] for call in client.send_content.call_args_list]
+        blocks = [packet["org.agentteams.run"]["blocks"][0] for packet in packets]
+        self.assertEqual([block["status"] for block in blocks], ["running", "succeeded", "failed"])
+        self.assertEqual([block["subagents"][0]["status"] for block in blocks], ["creating", "created", "failed"])
+        self.assertEqual(blocks[0]["subagent_action"], "spawn_agent")
+        self.assertEqual(blocks[0]["subagents"][0]["name"], "Reviewer")
+        self.assertEqual(packets[1]["m.relates_to"]["event_id"], "$first")
+        self.assertNotIn("private", json.dumps(packets))
 
     def test_progress_replaces_only_its_own_event(self):
         client = Mock()
@@ -1069,7 +1126,10 @@ class Native(unittest.TestCase):
                 # Test transport only. Loopback is the only available interface.
                 env = dict(PATH="/usr/local/bin:/usr/bin:/bin", HOME=str(account.ROOT),
                            GEMINI_API_KEY="offline-fixture",
-                           GOOGLE_GEMINI_BASE_URL="http://127.0.0.1:" + str(httpd.server_port))
+                           GOOGLE_GEMINI_BASE_URL="http://fixture.invalid")
+                # Exercise actual CLI routing through a loopback proxy fixture.
+                with patch.dict(os.environ, {"AT_LOGIN_HTTP_PROXY": "http://127.0.0.1:" + str(httpd.server_port)}):
+                    env.update(account.login_proxy())
                 return subprocess.Popen(["agy", "--no-server", *args], cwd="/opt/at/empty",
                     user=10301, group=10301, extra_groups=[], env=env, stdin=subprocess.PIPE,
                     stdout=subprocess.PIPE, start_new_session=True)
