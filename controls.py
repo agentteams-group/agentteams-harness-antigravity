@@ -233,6 +233,10 @@ class Controls:
                 display = "write_text"  # Private draft bookkeeping is not an output edit.
         block = dict(type="tool_call", tool_name=display, tool_call_id=key, status=status,
                      started_at=started, arguments=fields)
+        if name == "invoke_subagent":
+            state = {"running": "creating", "succeeded": "created", "failed": "failed"}[status]
+            block.update(subagent_action="spawn_agent", subagents=[dict(
+                id=key, name=fields.get("Role", ""), task=fields.get("TypeName", ""), status=state)])
         if status != "running":
             block.update(finished_at=int(time.time()*1000), result=preview)
         if self.output and name == "write_text":

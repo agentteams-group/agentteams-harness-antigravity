@@ -1,4 +1,4 @@
-"""One unmodified agy process per turn. Only ACP text crosses into chat."""
+"""One unmodified agy process per turn. Project text and bounded tool progress into chat."""
 import contextlib
 import json
 import os
@@ -95,10 +95,37 @@ class Session:
         self.approval = approval
         self.events = queue.Queue(maxsize=256)
         self.seq = 0
+        self.children = {}
         self.answer = []
         self.rejected = False
         self.session = None
         threading.Thread(target=self.read, daemon=True).start()
+
+    def subagent_update(self, update):
+        """Observe ACP dispatch only. A successful launch is not child completion."""
+        key, status = update.get("toolCallId"), update.get("status")
+        if not isinstance(key, str) or not key or len(key) > 256 or status not in (
+                "pending", "in_progress", "completed", "failed"):
+            return
+        if update["sessionUpdate"] == "tool_call":
+            args = update.get("rawInput") or update.get("args")
+            if (key in self.children or update.get("name") != "invoke_subagent"
+                    or not isinstance(args, dict)):
+                return
+            # Prompts and raw provider output can contain private model context.
+            details = {k: args[k] for k in ("Role", "TypeName") if isinstance(args.get(k), str)}
+            self.children[key] = (details, int(time.time() * 1000))
+        elif update.get("name", "invoke_subagent") != "invoke_subagent":
+            return
+        if not self.children.get(key):
+            return
+        details, started = self.children[key]
+        terminal = status in ("completed", "failed")
+        if terminal:
+            self.children[key] = None
+        self.adapter.controls.progress("invoke_subagent", "agy-child-" + key, details, started,
+                                       result={"dispatch": status} if terminal else None,
+                                       failed=status == "failed")
 
     def read(self):
         try:
@@ -155,6 +182,9 @@ class Session:
                 elif (msg["method"] == "session/update" and method == "session/prompt"
                       and data.get("sessionId") == self.session):
                     update = data.get("update", {})
+                    if (update.get("sessionUpdate") in ("tool_call", "tool_call_update")
+                            and self.adapter and not self.adapter.terminal and not self.adapter.refresh):
+                        self.subagent_update(update)
                     if update.get("sessionUpdate") == "agent_message_chunk":
                         delta = update.get("content", {}).get("text")
                         if isinstance(delta, str) and delta:

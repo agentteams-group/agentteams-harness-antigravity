@@ -73,10 +73,17 @@ def prepare():
                 raise RuntimeError("credential isolation check failed")
 
 
+def login_proxy():
+    # Never inherit ambient Docker proxy settings or pass login routing to tools.
+    return {key: os.environ["AT_LOGIN_" + key]
+             for key in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY")
+             if os.environ.get("AT_LOGIN_" + key)}
+
+
 def launch(*args):
     return subprocess.Popen(
         ["/usr/local/bin/agy", "--no-server", *args],
-        env={"HOME": str(ROOT), "PATH": "/usr/local/bin:/usr/bin:/bin",
+        env={**login_proxy(), "HOME": str(ROOT), "PATH": "/usr/local/bin:/usr/bin:/bin",
              "LANG": "C.UTF-8", "TERM": "dumb", "NO_COLOR": "1"},
         user=LOGIN_UID, group=LOGIN_UID, extra_groups=[], umask=0o077,
         cwd="/opt/at/empty", start_new_session=True,

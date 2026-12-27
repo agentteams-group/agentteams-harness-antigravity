@@ -146,3 +146,21 @@ The CLI manages its own request timeouts. To impose a prompt deadline,
 set AGENTTEAMS_AGY_PROMPT_TIMEOUT_SECONDS to a positive integer in the
 adapter environment. The default is unlimited. Login and approval expiry
 remain independent.
+
+## Login routing and tool approvals
+
+With the matching Docker Controller (agentscope-ai/AgentTeams#2059), set
+`AGENTTEAMS_ANTIGRAVITY_HTTPS_PROXY` on the **Controller** to an operator-managed
+proxy such as `http://egress:8080` reachable from the member container. The
+same prefix accepts `HTTP_PROXY`, `ALL_PROXY` and `NO_PROXY`. Do not embed
+credentials. Prefer explicit HTTP and HTTPS settings since CLI support for
+ALL_PROXY varies. Replace the container while retaining the member UID to
+pick up changes. Only the native login and ACP processes receive standard
+proxy variables. The Controller includes loopback and configured service
+hosts in the bypass list. Each member retains a separate login volume.
+
+Use the member approval setting (`ask` or `allow`) for TeamHarness calls.
+An assigned MCP service can override this choice. Automatic approval does
+not enable shell access or native subagents. When ACP reports an
+`invoke_subagent` call, the progress card shows dispatch status, not child
+completion. The default profile keeps native tools disabled.
