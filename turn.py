@@ -9,7 +9,7 @@ import tracing
 sys.path.insert(0, "/opt/agentteams/plugins/teamharness")
 from mcp.common import task_native
 
-from assets import worker
+from assets import reporting_time, worker
 from interactions import Interaction
 from runtime_observability import event
 from task_operation import tool_policy
@@ -59,6 +59,11 @@ class Turn:
     def __init__(self, env, client, msg, context, cancelled, identity=None, owner=None):
         context["role"] = task_native.native_role(env["AGENTTEAMS_AGENT_ROLE"])
         self.context = context
+        self.time_source = None
+        if (env.get("AGENTTEAMS_CONTROLLER_URL") and msg["event_id"].startswith("$")
+                and msg["room_id"].startswith("!") and (msg.get("sender") or "").startswith("@")
+                and not (msg.get("_task_protocol_meta") or {}).get("teamharness_coordination")):
+            self.time_source = (msg["room_id"], msg["sender"])
         self.registrations = {"task": {"origin": "agentteams.common.task_native",
                                        "entrypoint": str(Path(task_native.__file__).resolve())}}
         self.env = env
@@ -133,6 +138,8 @@ class Turn:
         if admission.get("receipts"):
             text += "\nConfirmed earlier effects. Do not repeat.\n" + json.dumps(admission["receipts"])
         tools = worker(self.env, dict(operation="catalog", context=context, bindings=self.bindings))
+        if self.time_source:
+            text = reporting_time(self.env, *self.time_source) + "\n" + text
         return ("Use call_mcp_tool with ServerName team, ToolName and Arguments. Available tools:\n"
                 + json.dumps(tools, ensure_ascii=False, separators=(",", ":")) + "\n" + text)
 
