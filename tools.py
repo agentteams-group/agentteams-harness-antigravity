@@ -108,12 +108,12 @@ def main():
             raise ValueError("tool outside this phase")
         if name in remotes:
             return remotes[name].call(arguments or {}, context.get("context", {}).get("scratchDirectory"))
-        if name in {"write_text", "read_text", "run_python"}:
+        if name in {"write_text", "read_text", "run_python", "execute_command"}:
             try:
                 text = workspace.invoke(context, name, arguments)
                 return dict(content=[dict(type="text", text=text)])
             except (ValueError, KeyError, TypeError, OSError) as exc:
-                return dict(isError=True, content=[dict(type="text", text=str(exc) if type(exc) is ValueError and (name == "run_python" or str(exc).startswith("Inspect the recovered output")) else "Check task path and size.")],
+                return dict(isError=True, content=[dict(type="text", text=str(exc) if type(exc) is ValueError and (name in ("run_python", "execute_command") or str(exc).startswith("Inspect the recovered output")) else "Check task path and size.")],
                             _meta=dict(confirmed=True))
         if name != "task":
             return base_call(name, arguments, **kwargs)

@@ -1,6 +1,13 @@
 #!/bin/bash
 set -euo pipefail
 export PATH=/opt/venv/bin:/usr/local/bin:/usr/bin:/bin
+# The login UID and the bridge must never search the Worker toolchain.
+if mountpoint -q /opt/agent-data; then
+    install -d -m 0755 /opt/agent-data/tools /opt/agent-data/tools/bin
+    install -d -o 10302 -g 10302 -m 0700 /opt/agent-data/projects
+else
+    unset AGENTTEAMS_AGY_PROJECT_EXEC
+fi
 source /opt/agentteams/scripts/lib/agentteams-env.sh
 umask 077
 if ! ensure_mc_credentials || ! agentteams_mc_host_configured; then

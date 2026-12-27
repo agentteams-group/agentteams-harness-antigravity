@@ -79,7 +79,7 @@ then reconnect in Model Connections to resume. No fallback provider is used.
 The private volume is scoped to one member UID and stays on this Docker host.
 
 See [admission evidence](ADMISSION.md) before deploying. The adapter does
-not support encrypted Matrix rooms, arbitrary shell tools or a standalone
+not support encrypted Matrix rooms, unrestricted host shells or a standalone
 model health probe. Account health stays unknown until live eligibility and
 model behavior are verified. Installing a fresh stack still requires an
 operator-provided image.
@@ -164,3 +164,56 @@ An assigned MCP service can override this choice. Automatic approval does
 not enable shell access or native subagents. When ACP reports an
 `invoke_subagent` call, the progress card shows dispatch status, not child
 completion. The default profile keeps native tools disabled.
+
+## Offline project execution
+
+Use this optional Docker Worker mode with [Core #2060](https://github.com/agentscope-ai/AgentTeams/pull/2060).
+The native login profile keeps command execution off. Only an assigned Worker
+execution sees the TeamHarness `execute_command` tool. It uses the existing
+approval, operation journal, tracing and progress path. Start with `ask`.
+Setting `allow` approves project scripts too, including code run by build plugins.
+
+### Operator setup
+
+1. Build the matching image and configure it as the Antigravity image on the
+   Controller. The host needs unprivileged user namespaces and, on AppArmor
+   systems, the AgentTeams Bubblewrap profile. Keep normal Docker resource limits
+   and a storage quota for build workloads.
+2. Run `bash coding-seccomp.sh docker-default.json > coding.json` with a trusted
+   Docker default profile. Review the diff. The selected Worker container needs
+   namespace creation and mount syscalls for Bubblewrap setup. Project code
+   receives a further seccomp filter denying namespace and mount operations.
+   Mount the reviewed JSON read-only inside the Controller, set
+   `AGENTTEAMS_ANTIGRAVITY_SECCOMP_FILE` to that path and set
+   `AGENTTEAMS_ANTIGRAVITY_CODING_UIDS` to the comma-separated resource UIDs
+   of trusted Workers. Recreate the containers without changing member UIDs.
+   Without opt-in the original offline Python tool remains available.
+3. Install Linux tools and offline dependencies as an operator in the Worker
+   volume under `/opt/agent-data/tools`. Put executables in its `bin` directory.
+   Provide a **credential-free** project copy in
+   `/opt/agent-data/projects/<task-id>` owned by UID/GID 10302, or let the
+   command create an empty repository. Remove repository credentials, sensitive
+   files, embedded tokens and authenticated Git remotes before import.
+   Task files, including hidden build files, are visible to the model via commands.
+   Do not reuse an old task ID for an unrelated project.
+
+### Task behavior
+
+Run commands from `/project` using Bash with errexit and pipefail. For example,
+run `git status --short; pnpm test; git diff > fix.patch` with `output` set to
+`fix.patch`. Only a successful command can publish one named regular file
+(up to 16 MiB) to the task output directory. Submit it through the normal task
+protocol. The project survives another command and container replacement.
+The toolchain is read-only. Up to 12 validated UTF-8 prepared task inputs
+(256 KiB each) can be selected via `inputs` and read under `/inputs`.
+The existing `read_text` and `write_text` boundaries remain unchanged.
+
+The sandbox gets a new PID and network namespace, no login or member home,
+no service environment or Docker socket, a disposable home in `/tmp` and
+no host procfs. Remote Git and online dependency downloads are unavailable.
+Some compilers and build daemons require additional runtime files. Prefer
+offline builds without background daemons. Each call has a 180-second wall
+limit, 150 CPU seconds per process, a 256 MiB file limit, a 16 GiB virtual
+address limit per process and a 16 KiB log preview. Use container limits for
+aggregate memory and CPU. Failed commands may leave project edits. Inspect
+`git diff` before retrying. Sandbox setup failure never triggers a direct shell.
