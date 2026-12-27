@@ -7,7 +7,7 @@ RUN CGO_ENABLED=0 go build -o /out/agt ./cmd/agt && /out/agt time --help >/dev/n
 
 FROM python:3.12-slim-bookworm AS runtime
 ARG TARGETARCH
-RUN apt-get update && apt-get install -y --no-install-recommends curl ca-certificates util-linux jq bash libseccomp2 \
+RUN apt-get update && apt-get install -y --no-install-recommends curl ca-certificates util-linux jq bash libseccomp2 git \
     && rm -rf /var/lib/apt/lists/*
 RUN set -eu; case "$TARGETARCH" in \
     arm64) suffix=arm; arch=arm64; hash=4ccca64dd7eb8aafcc0513350f4d7f3b46c71c2a71751eca329a0c492b4c59fe627d9e741786dcba0fb02c70143747392eb1380573ce0629690868afee409265 ;; \
