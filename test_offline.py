@@ -492,6 +492,44 @@ class Native(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     workspace.invoke(context, "write_text", dict(path=str(path), text="bad"))
 
+    def test_task_attention_reaches_shared_consumer_only(self):
+        import inbox
+        room, own, human = "!task:test", "@worker:test", "@user:test"
+        managed = object.__new__(inbox.Managed)
+        managed.owners, managed.rooms = {}, {room: "team"}
+        managed.agents, managed.own = {own}, own
+        managed.transport = {"groupPolicy": "allowlist", "groupAllowFrom": [human]}
+        answer = {"kind": "ask_user", "agent_id": own, "confirmation_id": "attention:t:n",
+                  "responses": [{"id": "decision", "selected": ["yes"]}]}
+        content = {"msgtype": "m.text", "body": "yes", ANSWER: answer}
+        raw = dict(type="m.room.message", event_id="$answer", sender=human, content=content)
+        matrix = inbox.WorkerMatrix("antigravity", recovery=Mock())
+        matrix.input = Mock(return_value=None)
+        sync = inbox.RawWorkerSync(matrix, None, own, managed.classify, None)
+        sync.checked_rooms.add(room)
+        with patch("runtime_hitl.consume_attention", return_value=True) as consume:
+            rows = sync.inputs(room, [raw])
+            self.assertEqual([item["intent"] for item in rows], ["context"])
+            self.assertNotIn("work", rows[0])
+            consume.assert_called_once_with(room, "$answer", rows[0]["input"])
+        self.assertIsNone(inbox.parse(room, raw, managed.rooms, own, managed.agents, managed.transport))
+        for invalid in [
+            dict(raw, sender="@stranger:test"), dict(raw, sender=own),
+            dict(raw, unsigned={"redacted_because": {"event_id": "$redact"}}),
+            dict(raw, content={**content, "m.new_content": {}}),
+            dict(raw, content={**content, ANSWER: dict(answer, confirmation_id="native")}),
+            dict(raw, content={**content, ANSWER: dict(answer, kind="tool_approval")}),
+            dict(raw, content={**content, "org.agentteams.coordination": {}}),
+            dict(raw, content={**content, ANSWER: dict(answer, agent_id="@another:test")}),
+        ]:
+            self.assertIsNone(managed.classify(room, invalid))
+        self.assertIsNone(managed.classify("!unknown:test", raw))
+        managed.rooms[room] = "personal"
+        self.assertIsNone(managed.classify(room, raw))
+        managed.rooms[room] = "team"
+        managed.transport = {"groupPolicy": "disabled"}
+        self.assertIsNone(managed.classify(room, raw))
+
     def test_verified_self_wake(self):
         import inbox
         own, room = "@bot:test", "!one:test"
