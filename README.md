@@ -1,9 +1,14 @@
-# AgentTeams Antigravity Harness (experimental)
+# AgentTeams Antigravity Harness
 
 Docker runtime for Manager, Leader and Worker. The official `agy` CLI chooses
 the account model and talks to Google over its supported native connection.
 No model API key or gateway model is configured. Availability and quota depend
 on the signed-in account. See [the tracking issue](https://github.com/agentscope-ai/AgentTeams/issues/2043).
+
+Each member authorizes its own session. Members signed in with the same
+Google account draw on that account’s quota. In AgentTeams, select
+`antigravity` to use this connection. Other Harnesses cannot select it
+as a shared gateway provider.
 
 ## Build and try
 

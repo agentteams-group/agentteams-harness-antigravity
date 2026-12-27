@@ -1,6 +1,6 @@
 # Antigravity admission evidence
 
-Status is experimental. [Core guide](https://github.com/agentscope-ai/AgentTeams/blob/main/docs/design/harness-integration-guide.md)
+[Core guide](https://github.com/agentscope-ai/AgentTeams/blob/main/docs/design/harness-integration-guide.md)
 and [task-room standard](https://github.com/agentscope-ai/AgentTeams/blob/main/docs/design/task-room-data-flow-standard.zh-CN.md)
 govern admission. No live run is counted from a local fixture.
 
@@ -31,7 +31,21 @@ The offline fault test injects authorization and quota exceptions at the
 turn boundary. Each blocks further turns across restarts and sends one
 sanitized progress notice. Live provider error mapping remains unverified.
 
-## Release gate
+## Subscription validation on Docker
+
+The 2026-12-27 run used Harness `5c7e1188`, Core `5a208352` and Dashboard
+`53278d17`. The signed-in Google AI Pro account used Gemini Helium at low
+thinking intensity. Each trial began with a separate request. All ten CSV
+tasks and all ten settlement tasks passed protocol, business and timing
+checks. The slowest runs took 274.231 and 316.303 seconds, respectively.
+The trial recorded 120 attachments. Four failed tool calls recovered without
+human intervention.
+
+These figures apply to this version and same-Harness teams. They exclude
+later Git and shell changes, cross-Harness combinations and device coverage.
+Build matching images locally before testing a different version.
+
+## Earlier release gate snapshot
 
 A signed-in Docker stack with Core dd451d07e executed live Manager
 messages and the debate squad's Leader plan and Worker submissions.
@@ -40,7 +54,7 @@ handoff, task_submitted and main_task_ready need phase admission.
 Ordinary task_assigned packets still pass through prepare_event.
 
 These smoke checks do not certify free-tier access, billing, revocation
-or formal admission. Guide counts remain 0/10 simple and 0/10 complex.
+or formal admission. At this point no full trial sets had been run.
 Run both guide cases with one Manager, one Leader and two Workers from
 fresh Human events. Record the resulting task graph, tool history, trace,
 elapsed time, user-visible results and artifact digests. Check the 300 s and
