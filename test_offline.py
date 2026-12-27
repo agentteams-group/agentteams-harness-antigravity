@@ -840,6 +840,60 @@ class Native(unittest.TestCase):
                     self.assertEqual(infer.call_count, 2)
                     self.assertEqual(recovery.checkpoint.call_count, count)
 
+    def test_failed_card_send_retries_without_restart(self):
+        db = sqlite3.connect(":memory:")
+        self.addCleanup(db.close)
+        owner = bridge.Bridge(db, account.Login())
+        gate = Interaction(Mock(), "!one:test", "@bot:test", "@admin:test", {}, "@admin:test")
+        gate.receipts = owner
+        gate.client.sync.return_value = {"next_batch": "before"}
+        for key, sends, status in [
+            ("lost-ack", [OSError("unknown delivery")], "cancelled"),
+            ("lost-close", ["$pending", OSError("offline")], "expired"),
+        ]:
+            with self.subTest(key=key):
+                gate.client.send_content.side_effect = sends
+                def card(state):
+                    return {APPROVAL: dict(request_id=key, status=state)}
+                with self.assertRaises(OSError):
+                    gate.wait(key, card, self.fail, timeout=0)
+                sink = Mock()
+                owner.retire_waiters(sink, "@other:test")
+                sink.send_content.assert_not_called()
+                sink.send_content.side_effect = [OSError("still offline"), "$sent"]
+                for _ in range(3):
+                    owner.retire_waiters(sink, "@bot:test")
+                self.assertEqual(sink.send_content.call_count, 2)
+                for sent in sink.send_content.call_args_list:
+                    self.assertEqual(sent.args, ("!one:test", card(status), "agy/" + key + "/" + status))
+                self.assertEqual(db.execute("SELECT count(*) FROM waiters").fetchone()[0], 0)
+
+    def test_approval_receipt_retry_does_not_replay_permission(self):
+        db = sqlite3.connect(":memory:")
+        self.addCleanup(db.close)
+        owner = bridge.Bridge(db, account.Login())
+        client = Mock()
+        client.request.return_value = {"joined": {"@admin:test": {}, "@bot:test": {}}}
+        gate = Interaction(client, "!one:test", "@bot:test", "@admin:test",
+                           {"member": {"personalRoomId": "!one:test"}}, "@admin:test")
+        gate.receipts = owner
+        client.sync.side_effect = self.approver(client)
+        client.send_content.side_effect = ["$pending", OSError("lost response")]
+        args = dict(ServerName="team", ToolName="read_text", Arguments={"path": "test.txt"})
+        call = dict(name="call_mcp_tool", toolCallId="request", rawInput=args, args=args)
+        frame = dict(toolCall=call, options=[dict(kind="allow_once", optionId="yes")])
+        with patch("interactions.approval_mode", return_value="ask"):
+            with self.assertRaises(OSError):
+                gate.permission(frame)
+            sent = client.send_content.call_args.args
+            self.assertEqual(sent[1][APPROVAL]["status"], "approved")
+            sink = Mock()
+            owner.retire_waiters(sink, "@bot:test")
+            owner.retire_waiters(sink, "@bot:test")
+            sink.send_content.assert_called_once_with(*sent)
+            self.assertIsNone(gate.permission(frame))
+            self.assertEqual(client.send_content.call_count, 2)
+
     def test_old_waiter_is_retired_by_the_same_member(self):
         db = sqlite3.connect(":memory:")
         self.addCleanup(db.close)

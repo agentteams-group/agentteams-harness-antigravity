@@ -69,7 +69,14 @@ class Interaction:
             if self.receipts:
                 terminal = "cancelled" if status == "pending" else status
                 self.receipts.save_waiter(request, self.own, self.room, card(terminal), terminal)
-            self.client.send_content(self.room, card(status), "agy/" + request + "/" + status)
+            try:
+                self.client.send_content(self.room, card(status), "agy/" + request + "/" + status)
+            except Exception:
+                # A lost acknowledgement may leave a visible pending card. Retry
+                # only the saved terminal card on the next poll, never the callback.
+                if self.receipts:
+                    self.receipts.retired.add(request)
+                raise
             if self.receipts and status != "pending":
                 self.receipts.clear_waiter(request)
         send("pending")
