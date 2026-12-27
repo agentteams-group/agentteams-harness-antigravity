@@ -27,6 +27,7 @@ from task_recovery import RecoveryConflict, RecoveryUnavailable, enabled
 from worker_handoff import recovery_scanned
 from worker_matrix_delivery import confirm_bound
 from worker_matrix_raw import publish_raw_saved
+from agentteams_workspace_prompt import workspace_prompt_for_turn, workspace_prompt_record
 from worker_runtime_config import refresh_worker_snapshot, project
 
 PROMPTS = {"manager": "manager/AGENTS.md", "team_leader": "agent/leader.md", "worker": "agent/worker.md"}
@@ -40,6 +41,12 @@ def role_for(role):
     if role not in PROMPTS:
         raise ValueError("unsupported member role")
     return role
+
+
+def role_instructions(role):
+    builtin = (Path("/opt/agentteams/plugins/teamharness/prompts") / PROMPTS[role]).read_text()
+    committed = workspace_prompt_for_turn(workspace_prompt_record(), role)
+    return builtin + ("\n" + committed if committed else "")
 
 
 def runtime(path, name):
@@ -179,7 +186,7 @@ class Bridge:
                     text += "\nAttachment unavailable inline. Use the Task file reference or request a text export."
             except (UnicodeError, RuntimeError, OSError, ValueError):
                 text += "\nCould not load the attachment. Do not assume its contents."
-        instructions = (Path("/opt/agentteams/plugins/teamharness/prompts") / PROMPTS[role]).read_text()
+        instructions = role_instructions(role)
         instructions += "\n" + "\n".join((self.assets.current or {}).values())
         start = time.monotonic()
         with self.login.lock:
