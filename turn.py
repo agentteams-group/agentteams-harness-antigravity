@@ -3,6 +3,9 @@ import json
 import os
 from pathlib import Path
 import sys
+import subprocess
+import account
+import project_runner
 import time
 import tracing
 
@@ -178,6 +181,34 @@ class Turn:
         finally:
             self.in_operation = False
 
+    def project(self, args):
+        # AppArmor must transition into Bubblewrap setup before no-new-privs.
+        # Launch only this fixed helper, as the tool UID, without MCP secrets.
+        # The general MCP process retains no-new-privs throughout.
+        if not project_runner.enabled(self.context):
+            raise PermissionError("project tool outside execution phase")
+        context = {key: self.context[key] for key in ("role", "execution", "context", "resuming")
+                   if key in self.context}
+        with subprocess.Popen(
+                ["/opt/venv/bin/python", "-IB", "/opt/at/project_runner.py"],
+                env={"AGENTTEAMS_AGY_PROJECT_EXEC": "1"}, cwd="/opt/at",
+                user=account.TOOL_UID, group=account.TOOL_UID, extra_groups=[], umask=0o077,
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as proc:
+            payload = json.dumps(dict(context=context, arguments=args)).encode()
+            try:
+                while not self.cancelled():
+                    try:
+                        data, _ = proc.communicate(payload, timeout=0.25)
+                        if proc.returncode:
+                            raise RuntimeError("project runner failed")
+                        return json.loads(data)
+                    except subprocess.TimeoutExpired:
+                        payload = None
+                raise InterruptedError()
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+
     def execute(self, request, forward, name, key, args):
         operation = None
         message = self.identity and "event_key" in self.identity
@@ -203,7 +234,10 @@ class Turn:
                 self.owner.message_pending_tools(self.identity, operation)
             else:
                 self.owner.tools_current(self.identity, verification=True)
-        response = forward(request)
+        if name == "execute_command":
+            response = dict(jsonrpc="2.0", id=request["id"], result=self.project(args))
+        else:
+            response = forward(request)
         result = response["result"]
         if operation:
             finish = self.owner.message_finish_tools if message else self.owner.finish_tools

@@ -44,6 +44,9 @@ jobs:
             opts+=(--security-opt apparmor=agentteams-bwrap)
           fi
           docker run --rm --network none --user 10302:10302 --cap-drop ALL \
-            --security-opt no-new-privileges "${opts[@]}" \
+            "${opts[@]}" \
             --tmpfs /opt/agent-data:uid=10302,gid=10302,mode=0700 execution-test \
             bash -ec 'mkdir -p /opt/agent-data/tools/bin /opt/agent-data/projects; /opt/venv/bin/python -B test_project.py -v'
+      - name: Report profile denials
+        if: failure()
+        run: sudo journalctl -k -b --grep='apparmor="DENIED".*agentteams-bwrap' --no-pager | tail -30

@@ -1,6 +1,8 @@
 """Offline, task-scoped builds. No login home, service credentials or host sockets."""
 import ctypes
 import errno
+import json
+import sys
 import os
 from pathlib import Path
 import re
@@ -104,12 +106,12 @@ def run(context, args):
                 "--ro-bind", "/usr", "/usr", "--symlink", "usr/bin", "/bin",
                 "--symlink", "usr/lib", "/lib", "--symlink", "usr/lib64", "/lib64",
                 "--ro-bind", "/etc/ld.so.cache", "/etc/ld.so.cache",
-                "--dev", "/dev", "--tmpfs", "/tmp", "--setenv", "HOME", "/tmp",
+                "--dev", "/dev", "--dir", "/tmp", "--setenv", "HOME", "/tmp",
                 "--setenv", "LANG", "C.UTF-8", "--setenv", "GIT_TERMINAL_PROMPT", "0",
                 "--setenv", "PATH", "/opt/agent-data/tools/bin:/usr/local/bin:/usr/bin:/bin",
                 "--ro-bind", str(tools), str(tools), "--ro-bind", tmp, "/inputs",
                 "--bind", str(project), "/project", "--chdir", "/project",
-                "--", "/bin/bash", "--noprofile", "--norc", "-e", "-o", "pipefail", "-c", command]
+                "--", "/usr/bin/setpriv", "--no-new-privs", "/bin/bash", "--noprofile", "--norc", "-e", "-o", "pipefail", "-c", command]
         try:
             proc = subprocess.run(argv, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
                                   env={}, pass_fds=(policy.fileno(),), timeout=TIMEOUT)
@@ -127,3 +129,15 @@ def run(context, args):
                 workspace.protect_output(context, target)
                 message += "\n" + workspace.save(target, artifact.read(16 << 20))
         return "Project command exited 0. " + message
+
+if __name__ == "__main__":
+    sys.path.insert(0, "/opt/at")
+    request = json.load(sys.stdin)
+    try:
+        message = run(request["context"], request["arguments"])
+    except (KeyError, OSError, TypeError, ValueError) as exc:
+        message = str(exc) if type(exc) is ValueError else "Check task project, input and output paths."
+        reply = dict(isError=True, content=[dict(type="text", text=message)], _meta=dict(confirmed=True))
+    else:
+        reply = dict(content=[dict(type="text", text=message)])
+    print(json.dumps(reply))
