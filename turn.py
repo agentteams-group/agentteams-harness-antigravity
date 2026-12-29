@@ -62,6 +62,7 @@ class Turn:
     def __init__(self, env, client, msg, context, cancelled, identity=None, owner=None):
         context["role"] = task_native.native_role(env["AGENTTEAMS_AGENT_ROLE"])
         self.context = context
+        self.context_usage = None
         self.time_source = None
         if (env.get("AGENTTEAMS_CONTROLLER_URL") and msg["event_id"].startswith("$")
                 and msg["room_id"].startswith("!") and (msg.get("sender") or "").startswith("@")
