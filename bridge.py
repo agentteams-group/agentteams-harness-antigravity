@@ -1,5 +1,6 @@
 """Durable Matrix intake and task recovery for the native Docker runtime."""
 import hashlib
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
@@ -16,6 +17,7 @@ import account
 import acp
 import tracing
 from assets import Assets, worker
+from chat_context_http import context_handler
 from journal import Record
 from turn import Turn, prepare, task_native
 from controls import Controls, Stopped, reply_fields
@@ -97,6 +99,7 @@ class Bridge:
         self.assets = Assets()
         self.next_refresh = 0
         self.managed = None
+        self.context_member = None
         self.admitted = set()
         self.closed_turns = set()
         db.execute("CREATE TABLE IF NOT EXISTS waiters (id TEXT PRIMARY KEY, actor TEXT, room TEXT, card TEXT, status TEXT)")
@@ -136,6 +139,35 @@ class Bridge:
     def save(self, key, value):
         with self.lock, self.db:
             self.db.execute("INSERT OR REPLACE INTO state VALUES (?,?)", (key, value))
+
+    def save_session(self, key, ref, usage):
+        # Commit the native binding and its latest window together. A new
+        # turn without a snapshot must not inherit another session's counts.
+        with self.lock, self.db:
+            self.db.executemany("INSERT OR REPLACE INTO state VALUES (?,?)",
+                                [(key, ref), ("usage/" + key, json.dumps(usage))])
+
+    def context(self, room, action):
+        if action != "get":
+            return dict(status="unsupported", read_only=True)
+        if self.context_member and not self.login.paused():
+            role, _ = self.context_member
+            key = f"usage/session/{self.login.epoch}/{role}/{room}"
+            usage = json.loads(self.get(key) or "null")
+            if usage:
+                return dict(status="ready", read_only=True, **usage)
+        return dict(status="unavailable", read_only=True)
+
+    def serve_context(self, address):
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass  # Do not log room IDs or request headers.
+
+        handler = context_handler(Handler, lambda: self.context_member[1] if self.context_member else "",
+                                  self.context)
+        server = ThreadingHTTPServer(address, handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        return server
 
     def run(self, key, text, env, cancelled=lambda: False, *, client, msg, identity=None, owner=None, context=None):
         epoch = self.login.epoch
@@ -277,7 +309,7 @@ class Bridge:
                                                acknowledgements=delivery["acknowledgements"]))
             self.save(cursor, json.dumps(dict(session=ref, middle=updated)))
         self.save("instructions/" + ref, snapshot)
-        self.save(session_key, ref)
+        self.save_session(session_key, ref, adapter.context_usage)
         event("antigravity.turn", role=role, elapsed_ms=int((time.monotonic() - start) * 1000),
               usage_available=bool(usage))
         return answer
@@ -424,6 +456,7 @@ class Bridge:
         client = MatrixClient(matrix["homeserver"], matrix["accessToken"])
         if client.request("GET", "/_matrix/client/v3/account/whoami").get("user_id") != own:
             raise ValueError("Matrix identity mismatch")
+        self.context_member = role, matrix["accessToken"]
         self.retire_waiters(client, own)
         if role != "manager" and not enabled():
             raise ValueError("managed member needs a Controller and process identity")
@@ -450,6 +483,7 @@ def main():
         server.login = account.Login()
         threading.Thread(target=server.serve_forever, daemon=True).start()
         bridge = Bridge(sqlite3.connect(account.STATE / "state.db", check_same_thread=False), server.login)
+        bridge.serve_context(("0.0.0.0", int(os.getenv("AGENTTEAMS_CONSOLE_PORT", "8088"))))
         while True:
             try:
                 with server.login.lock:

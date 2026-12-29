@@ -379,6 +379,57 @@ class Native(unittest.TestCase):
         with self.assertRaises(PermissionError):
             turn.claim("run_python", args["Arguments"])
 
+    def test_context_usage_is_authenticated_read_only_and_scoped(self):
+        import acp
+        import hmac
+        import http.client
+        import io
+        def update(session, used, size):
+            return dict(method="session/update", params=dict(sessionId=session, update=dict(
+                sessionUpdate="usage_update", used=used, size=size)))
+        history = dict(method="session/update", params=dict(sessionId="this", update=dict(
+            sessionUpdate="agent_message_chunk", content=dict(text="old answer"))))
+        rows = [update("this", 0, 100), history, dict(id=1, result={}),
+                update("this", 37, 100), update("other", 42, 100),
+                update("this", True, 100), update("this", 1, 0), update("this", -1, 100),
+                update("this", 1, 2**63), dict(id=2, result={"usage": {"inputTokens": 88}})]
+        proc = Mock(stdin=io.BytesIO(), stdout=io.BytesIO(b"".join(json.dumps(row).encode() + b"\n" for row in rows)))
+        adapter = Mock()
+        session = acp.Session(proc, lambda: False, Mock(), adapter)
+        session.rpc("session/load", sessionId="this")
+        self.assertEqual(adapter.context_usage, dict(used_tokens=0, window_tokens=100))
+        self.assertEqual(session.answer, [])
+        session.session = "this"
+        session.rpc("session/prompt")
+        b = bridge.Bridge(sqlite3.connect(":memory:", check_same_thread=False), account.Login())
+        b.context_member = "team_leader", "fixture"
+        key = f"session/{b.login.epoch}/team_leader/!a:test"
+        b.save_session(key, "private-session", adapter.context_usage)
+        server = b.serve_context(("127.0.0.1", 0))
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        def request(method="GET", authorized=True):
+            conn = http.client.HTTPConnection(*server.server_address, timeout=3)
+            self.addCleanup(conn.close)
+            token = hmac.digest(b"fixture", b"agentteams:chat-context:v1", "sha256").hex()
+            path = "/api/v1/chat/context" + ("?room_id=%21a%3Atest" if method == "GET" else "/compact")
+            conn.request(method, path, json.dumps(dict(room_id="!a:test")) if method == "POST" else None,
+                         {"Authorization": "Bearer " + token} if authorized else {})
+            resp = conn.getresponse()
+            return resp.status, json.load(resp)
+        self.assertEqual(request(authorized=False)[0], 401)
+        self.assertEqual(request(), (200, dict(status="ready", read_only=True, used_tokens=37, window_tokens=100)))
+        self.assertEqual(request("POST")[1]["status"], "unsupported")
+        self.assertEqual(b.context("!b:test", "get")["status"], "unavailable")
+        b.context_member = "worker", "fixture"
+        self.assertEqual(request()[1]["status"], "unavailable")
+        b.context_member = "team_leader", "fixture"
+        b.login.epoch += 1
+        self.assertEqual(request()[1]["status"], "unavailable")
+        b.login.epoch -= 1
+        b.save_session(key, "replacement", None)
+        self.assertEqual(request()[1]["status"], "unavailable")
+
     def test_subagent_dispatch_progress(self):
         import acp
         import io
@@ -1268,6 +1319,10 @@ class Native(unittest.TestCase):
                         b.chat(client, msg, env)
                         self.assertEqual(client.send_text.call_args.args[1], "offline reply")
                     self.assertEqual(client.send_text.call_count, 3)
+                    b.context_member = role, "fixture"
+                    stats = b.context("!two:test", "get")
+                    self.assertEqual(stats["status"], "ready")
+                    self.assertGreater(stats["window_tokens"], 0)
                     self.assertEqual(b.db.execute("SELECT count(distinct v) FROM state WHERE k LIKE 'session/%'").fetchone()[0], 2)
                     for (ref,) in b.db.execute("SELECT v FROM state WHERE k LIKE 'session/%'"):
                         self.assertTrue(journal.digest(ref))

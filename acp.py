@@ -179,9 +179,15 @@ class Session:
                         self.send(id=msg["id"], result={"outcome": choice})
                     else:
                         self.send(id=msg["id"], error={"code": -32601, "message": "unsupported"})
-                elif (msg["method"] == "session/update" and method == "session/prompt"
-                      and data.get("sessionId") == self.session):
+                elif (msg["method"] == "session/update" and data.get("sessionId")
+                      and data["sessionId"] == (params.get("sessionId") if method == "session/load" else self.session)):
                     update = data.get("update", {})
+                    if update.get("sessionUpdate") == "usage_update" and self.adapter:
+                        used, size = update.get("used"), update.get("size")
+                        if type(used) is int and type(size) is int and 0 <= used <= size < 2**63 and size > 0:
+                            self.adapter.context_usage = dict(used_tokens=used, window_tokens=size)
+                    if method != "session/prompt":
+                        continue
                     if (update.get("sessionUpdate") in ("tool_call", "tool_call_update")
                             and self.adapter and not self.adapter.terminal and not self.adapter.refresh):
                         self.subagent_update(update)
@@ -280,6 +286,8 @@ def turn(prompt, workspace, env, session=None, cancelled=lambda: False, approval
             if init["protocolVersion"] != 1:
                 raise RuntimeError("unsupported ACP version")
             config = dict(cwd="/opt/at/empty", mcpServers=[mcp])
+            if adapter:
+                adapter.context_usage = None
             if session:
                 setup = rpc.rpc("session/load", sessionId=session, **config)
             else:
