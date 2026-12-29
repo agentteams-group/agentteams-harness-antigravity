@@ -1278,7 +1278,9 @@ class Native(unittest.TestCase):
                 fake = Path("/tmp/bin/agt")
                 fake.parent.mkdir()
                 fake.parent.chmod(0o755)
-                fixture = dict(ok=True, sourceEventId="$create",
+                notice = ("已受理「Review」，接下来在任务房间规划和执行。"
+                          "[查看任务](#workbench/tasks/main-1/collaboration?room=%21task%3Atest)")
+                fixture = dict(ok=True, sourceEventId="$create", displayText=notice,
                                task=dict(id="main-1", title="Review", kind="main", status="planned", roomId="!task:test"),
                                notification=dict(recipient="lead", status="queued", eventId="notice"))
                 fake.write_text("#!/bin/sh\nset -eu\ntest \"$AGENTTEAMS_ORIGIN_EVENT_ID\" = '$create'\n"
@@ -1289,7 +1291,7 @@ class Native(unittest.TestCase):
                 b = bridge.Bridge(sqlite3.connect(":memory:"), account.Login())
                 msg = dict(room_id="!one:test", event_id="$create", sender="@admin:test", body="Review")
                 b.chat(client, msg, env)
-                self.assertIn("main-1", client.send_text.call_args.args[1])
+                self.assertEqual(client.send_text.call_args.args[1], notice)
                 self.assertEqual(httpd.after_terminal, 0)
                 b.db.close()
             httpd.shutdown()
