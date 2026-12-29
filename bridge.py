@@ -59,7 +59,8 @@ def runtime(path, name):
     team = doc.get("team") or {}
     rooms = {}
     if member.get("personalRoomId"):
-        rooms[member["personalRoomId"]] = "personal"
+        # A managed worker room can include the Manager alongside the user.
+        rooms[member["personalRoomId"]] = "personal" if role == "manager" else "worker"
     # A promoted worker retains its original room. The team's assistant
     # conversation is a separate DM governed by the same Matrix DM policy.
     if role == "team_leader" and team.get("leaderDmRoomId"):

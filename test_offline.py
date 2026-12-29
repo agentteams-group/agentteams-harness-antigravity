@@ -225,8 +225,40 @@ class Native(unittest.TestCase):
                 bridge, "project", return_value={"channels": {"matrix": {}}}
             ):
                 _, _, rooms, _ = bridge.runtime(path, "member")
-            self.assertEqual(rooms["!original:test"], "personal")
+            self.assertEqual(rooms["!original:test"], "personal" if role == "manager" else "worker")
             self.assertEqual(rooms.get("!assistant:test"), "personal" if role == "team_leader" else None)
+
+    def test_worker_room_with_manager_preserves_dm_policy_and_private_controls(self):
+        import inbox
+        own, admin, manager = "@bot:test", "@admin:test", "@manager:test"
+        room, private = "!worker:test", "!assistant:test"
+        path = Mock()
+        path.read_bytes.return_value = json.dumps({
+            "member": {"role": "standalone", "personalRoomId": room},
+        }).encode()
+        with patch.dict(os.environ, AGENTTEAMS_AGENT_ROLE="worker"), patch.object(
+            bridge, "project", return_value={"channels": {"matrix": {}}}
+        ):
+            _, _, rooms, _ = bridge.runtime(path, "bot")
+        rooms[private] = "personal"
+        raw = dict(event_id="$hi", type="m.room.message", sender=admin,
+                   content=dict(msgtype="m.text", body="nihao"))
+        policy = dict(dm=dict(policy="allowlist", allowFrom=[admin]), groupPolicy="disabled")
+        args = rooms, own, {manager}, policy
+        self.assertIsNone(inbox.parse(room, dict(raw, sender="@other:test"), *args))
+        client = Mock()
+        client.request.return_value = dict(joined={own: {}, admin: {}, manager: {}})
+        msg = inbox.parse(room, raw, *args)[2]
+        self.assertTrue(msg["_addressed"])
+        with patch("controls.GroupRun.start") as start:
+            with bridge.Controls(client, msg, {"event_key": "hi"}, None) as controls:
+                self.assertIs(controls.group, start.return_value)
+            start.assert_called_once_with("antigravity", room, admin, controls.run,
+                                          request=client.request, task=None)
+        msg = inbox.parse(private, raw, *args)[2]
+        with self.assertRaisesRegex(PermissionError, "direct room membership changed"):
+            with bridge.Controls(client, msg, {"event_key": "hi"}, None):
+                self.fail("accepted a third participant in a private conversation")
 
     def test_login(self):
         self.assertFalse(account.signed_in())
