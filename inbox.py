@@ -4,7 +4,7 @@ import threading
 from urllib.parse import quote
 
 from agentteams_receipts import Receipts, completed_turns
-from leader_room_input import is_leader_intake, managed_leader_room_input, quiet_leader_result, triage_prompt
+from leader_room_input import is_leader_intake, managed_leader_room_input, leader_result, triage_prompt
 from matrix_channel import matrix_events, matrix_transaction_id
 from runtime_hitl import attention_answer
 from runtime_observability import event
@@ -261,8 +261,11 @@ class Managed:
         packet = msg.get("_task_protocol_meta", {}).get("teamharness_coordination", {})
         if packet.get("kind") == "assistant_digest":
             return matrix.message_cancel(identity)
-        if msg.get("_leader_intake") and quiet_leader_result(answer):
-            return matrix.message_complete(identity)
+        if msg.get("_leader_intake"):
+            # Apply the shared delivery policy to both fresh and recovered replies.
+            answer = leader_result(answer, allow_unmarked=True)
+            if answer == "NO_REPLY":
+                return matrix.message_complete(identity)
         if answer.strip() == "NO_REPLY":
             from mcp.common.task_native import invoke
             if is_phase(packet):

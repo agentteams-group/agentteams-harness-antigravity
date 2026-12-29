@@ -579,6 +579,31 @@ class Native(unittest.TestCase):
         receipts.clear_waiter.assert_called_once()
         self.assertEqual(client.send_content.call_args.args[1]["com.agentteams.execution"]["status"], "completed")
 
+    def test_leader_delivery_strips_private_header_before_matrix_send(self):
+        import inbox
+        for recovery in ("resume", "deliver"):
+            for intake, raw, expected in (
+                (True, "PUBLIC_REPLY\n你好", "你好"),
+                (True, "NO_REPLY", None),
+                (True, "PUBLIC_REPLY", None),
+                (True, "plain answer", "plain answer"),
+                (False, "PUBLIC_REPLY\nquoted example", "PUBLIC_REPLY\nquoted example"),
+            ):
+                handler = Mock()
+                claim = dict(recovery=recovery, identity={}, saved_result=raw, execution={"checkpoint": {}})
+                handler.matrix.message_claim.return_value = claim
+                handler.matrix.message_save_reply.return_value = claim
+                handler.bridge.run.return_value = raw
+                msg = dict(room_id="!team", event_id="$source", body="你好", _leader_intake=intake)
+                with patch.object(inbox, "require_unencrypted_room"), patch.object(inbox, "publish_raw_saved") as send:
+                    inbox.Managed.message(handler, "k", "!team", msg, {})
+                    if expected is None:
+                        send.assert_not_called()
+                        handler.matrix.message_complete.assert_called_once()
+                    else:
+                        self.assertEqual(send.call_args.args[2], expected)
+                        handler.matrix.message_delivered.assert_called_once()
+
     def test_task_supplement_requires_native_receipt(self):
         import inbox
         member, sender = "@dev:test", "@admin:test"
