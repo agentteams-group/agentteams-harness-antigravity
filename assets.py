@@ -14,14 +14,34 @@ PLUGIN = Path("/opt/agentteams/plugins/teamharness")
 
 
 def skills(role, desired, name, prefix, cache):
+    # The bridge adds the Core plugin root during startup, before the first refresh.
+    from mcp.common.task_cli import worker_instructions
+
     role = "leader" if role == "team_leader" else role
     manifest = yaml.safe_load((PLUGIN / "plugin.yaml").read_bytes())
+    retired = {"task-execution", "task-delegation"}
+    requested = {key for key in desired.get("skills") or [] if key.removeprefix("teamharness-") not in retired}
+    if role in {"worker", "remote-member"}:
+        # A stale assignment must not reinstall the full role guide or Leader tools.
+        requested -= {"teamharness-task-management", "project-management", "team-coordination", "roomflow",
+                      "teamharness-project-management", "teamharness-team-coordination", "teamharness-roomflow"}
     selected = {}
     for section in manifest["skills"].values():
         for skill in section:
-            if role in skill["roles"] and skill["id"] != "mcporter":
-                selected[skill["id"]] = (PLUGIN / skill["path"] / "SKILL.md").read_text()
-    for skill in sorted(set(desired.get("skills") or []) - selected.keys()):
+            key = skill["id"]
+            if role not in skill["roles"] or key == "mcporter":
+                continue
+            # Every selected body becomes part of the ACP prompt. Keep optional skills opt-in.
+            if key == "repository-changes" and key not in requested:
+                continue
+            body = (PLUGIN / skill["path"] / "SKILL.md").read_text()
+            if key == "task-management":
+                if role in {"worker", "remote-member"}:
+                    body = worker_instructions(body)
+                elif role == "manager":
+                    body = body.partition("## Plan as Leader")[0].strip()
+            selected[key] = body
+    for skill in sorted(requested - selected.keys()):
         target = cache / skill
         sync_skill_files(prefix, name, skill, target)
         selected[skill] = (target / "SKILL.md").read_text()
