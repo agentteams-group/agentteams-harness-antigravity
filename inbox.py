@@ -97,7 +97,9 @@ def parse(room, raw, rooms, own, agents, transport, *, leader=False, intake=Fals
                      coordination_session=packet["session_id"], _task_protocol_meta=packet["meta"]))
     if sender == own or room not in rooms or raw.get("type") != "m.room.message":
         return
-    direct = rooms[room] == "personal"
+    # Worker rooms accept unmentioned human messages under the DM policy,
+    # but only private conversations can use two-member DirectRun controls.
+    direct = rooms[room] in ("personal", "worker")
     policy = (transport.get("dm") or {}).get("policy") if direct else transport.get("groupPolicy")
     allowed = (transport.get("dm") or {}).get("allowFrom", []) if direct else transport.get("groupAllowFrom", [])
     if policy == "disabled" or (policy and policy != "open" and sender not in allowed and "*" not in allowed):
@@ -114,11 +116,11 @@ def parse(room, raw, rooms, own, agents, transport, *, leader=False, intake=Fals
         return "message", None, dict(room_id=room, event_id=raw["event_id"], sender=sender,
                                     body=triage_prompt(room, raw["event_id"], content["body"]), _leader_intake=True)
     payload = {"rooms": {"join": {room: {"timeline": {"events": [raw]}}}}}
-    messages = matrix_events(payload, rooms, own, agents)
+    messages = matrix_events(payload, {room: "personal" if direct else rooms[room]}, own, agents)
     if messages:
         if sender not in agents and (direct or own in (content.get("m.mentions") or {}).get("user_ids", [])):
             messages[0]["_addressed"] = True
-        if direct and sender not in agents:
+        if rooms[room] == "personal" and sender not in agents:
             messages[0]["_direct_agent"] = own
         return "message", None, messages[0]
 
@@ -208,7 +210,7 @@ class Managed:
                     if work.get("task_id") == tid and not row.get("native_commit"):
                         self.bridge.assignments[work["team_id"], tid] = msg
                     continue
-                if not msg.get("coordination_session") and rooms[room] != "personal":
+                if not msg.get("coordination_session") and rooms[room] not in ("personal", "worker"):
                     with self.bridge.lock:
                         active = [run for run in self.bridge.task_runs.values() if run.msg["room_id"] == room]
                     if len(active) > 1:
