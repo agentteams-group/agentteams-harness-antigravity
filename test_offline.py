@@ -546,10 +546,23 @@ class Native(unittest.TestCase):
                 (target / "SKILL.md").write_text(prefix)
             with patch.object(assets, "sync_skill_files", sync):
                 for prefix in ("first", "second"):
-                    loaded = assets.skills("worker", {"skills": ["custom"]}, "demo", prefix, cache)
+                    desired = {"skills": ["custom", "task-execution", "task-delegation",
+                                          "teamharness-task-management", "project-management", "roomflow"]}
+                    loaded = assets.skills("worker", desired, "demo", prefix, cache)
                     self.assertEqual(loaded["custom"], prefix)
-                    self.assertIn("task-execution", loaded)
-                    self.assertNotIn("resource-management", loaded)
+                    self.assertFalse({"task-execution", "task-delegation", "project-management",
+                                      "resource-management", "repository-changes", "roomflow",
+                                      "teamharness-task-management"}.intersection(loaded))
+                    body = loaded["task-management"]
+                    self.assertIn("## Execute as Worker", body)
+                    self.assertIn("## Read artifacts", body)
+                    self.assertNotIn("## Manager intake", body)
+                    self.assertNotIn("as Leader", body)
+                leader = assets.skills("team_leader", {}, "demo", "third", cache)
+                self.assertIn("## Plan as Leader", leader["task-management"])
+                manager = assets.skills("manager", {}, "demo", "third", cache)
+                self.assertIn("## Manager intake", manager["task-management"])
+                self.assertNotIn("## Execute as Worker", manager["task-management"])
                 self.assertNotIn("custom", assets.skills("worker", {}, "demo", "third", cache))
             task = Path(root) / "tasks/owned"
             out = task / "workspace"
