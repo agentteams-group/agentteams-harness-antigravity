@@ -8,6 +8,7 @@ RUN CGO_ENABLED=0 go build -o /out/agt ./cmd/agt && /out/agt time --help >/dev/n
 FROM python:3.12-slim-bookworm AS runtime
 ARG TARGETARCH
 LABEL io.agentteams.harness.bwrap="1"
+LABEL io.agentteams.harness.envproxy="project-https-v1"
 RUN apt-get update && apt-get install -y --no-install-recommends curl ca-certificates util-linux jq bash libseccomp2 git bubblewrap \
     && rm -rf /var/lib/apt/lists/*
 RUN set -eu; case "$TARGETARCH" in \
@@ -27,7 +28,7 @@ COPY --from=at /plugins/teamharness/ /opt/agentteams/plugins/teamharness/
 COPY --from=at /manager/agent/ /opt/agentteams/agent/
 COPY --from=at /LICENSE /usr/share/licenses/agentteams/LICENSE
 RUN chmod 755 /opt/agentteams/scripts/lib/mc-wrapper.sh && ln -sf /opt/agentteams/scripts/lib/mc-wrapper.sh /usr/local/bin/mc
-COPY project_runner.py isolated_python.py direct_run.py controls.py remote.py before_model.py tracing.py journal.py assets.py workspace.py inbox.py interactions.py turn.py account.py acp.py bridge.py relay.py tools.py at.md entrypoint.sh /opt/at/
+COPY project_https.py project_runner.py isolated_python.py direct_run.py controls.py remote.py before_model.py tracing.py journal.py assets.py workspace.py inbox.py interactions.py turn.py account.py acp.py bridge.py relay.py tools.py at.md entrypoint.sh /opt/at/
 COPY --chmod=755 health.py /opt/agentteams/harness-health
 WORKDIR /opt/at
 LABEL io.agentteams.harness.prompt-source="workspace-v1"

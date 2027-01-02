@@ -24,7 +24,7 @@ jobs:
           RUN apt-get update && apt-get install -y --no-install-recommends libseccomp2 git util-linux bubblewrap bash
           RUN python -m venv /opt/venv && /opt/venv/bin/pip install python-pptx==1.0.2
           WORKDIR /opt/at
-          COPY workspace.py project_runner.py isolated_python.py test_execution.py test_project.py ./
+          COPY workspace.py project_https.py project_runner.py isolated_python.py test_execution.py test_project.py ./
           EOF
       - name: Verify isolation, recovery and binary delivery on native Linux
         run: |

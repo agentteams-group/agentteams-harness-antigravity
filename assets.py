@@ -7,10 +7,18 @@ import threading
 
 import yaml
 import account
+import project_https
 from worker_runtime_config import sync_skill_files
 from runtime_observability import event
 
 PLUGIN = Path("/opt/agentteams/plugins/teamharness")
+
+
+class SkillSnapshot(dict):
+    """Keep downloaded packages separate from prompt-only builtins."""
+    def __init__(self):
+        super().__init__()
+        self.packages = {}
 
 
 def skills(role, desired, name, prefix, cache):
@@ -25,7 +33,7 @@ def skills(role, desired, name, prefix, cache):
         # A stale assignment must not reinstall the full role guide or Leader tools.
         requested -= {"teamharness-task-management", "project-management", "team-coordination", "roomflow",
                       "teamharness-project-management", "teamharness-team-coordination", "teamharness-roomflow"}
-    selected = {}
+    selected = SkillSnapshot()
     for section in manifest["skills"].values():
         for skill in section:
             key = skill["id"]
@@ -45,6 +53,8 @@ def skills(role, desired, name, prefix, cache):
         target = cache / skill
         sync_skill_files(prefix, name, skill, target)
         selected[skill] = (target / "SKILL.md").read_text()
+        if role == "worker" and project_https.projected():
+            selected.packages[skill] = project_https.manifest(target)
     return selected
 
 

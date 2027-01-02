@@ -6,6 +6,7 @@ import sys
 import subprocess
 import account
 import project_runner
+import project_https
 import time
 import tracing
 
@@ -82,6 +83,7 @@ class Turn:
         self.terminal = None
         self.cancelled = cancelled
         self.allowed = {}
+        self.skill_snapshot = {}
         self.interaction = None
         self.bindings = {}
         if env.get("TEAMHARNESS_RUNTIME_CONFIG"):
@@ -190,9 +192,9 @@ class Turn:
             raise PermissionError("project tool outside execution phase")
         context = {key: self.context[key] for key in ("role", "execution", "context", "resuming")
                    if key in self.context}
-        with subprocess.Popen(
+        with project_https.task_skills(account.STATE / "skills", self.skill_snapshot, account.TOOL_UID) as entry, subprocess.Popen(
                 ["/opt/venv/bin/python", "-IB", "/opt/at/project_runner.py"],
-                env={"AGENTTEAMS_AGY_PROJECT_EXEC": "1"}, cwd="/opt/at",
+                env={"AGENTTEAMS_AGY_PROJECT_EXEC": "1", **entry}, cwd="/opt/at",
                 user=account.TOOL_UID, group=account.TOOL_UID, extra_groups=[], umask=0o077,
                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as proc:
             payload = json.dumps(dict(context=context, arguments=args)).encode()

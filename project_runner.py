@@ -1,4 +1,4 @@
-"""Offline, task-scoped builds. No login home, service credentials or host sockets."""
+"""Task builds with isolated networking and optional EnvProxy HTTPS."""
 import ctypes
 import errno
 import json
@@ -9,6 +9,10 @@ import re
 import stat
 import subprocess
 import tempfile
+
+if __name__ == "__main__":
+    sys.path.insert(0, "/opt/at")
+import project_https
 
 DATA = Path("/opt/agent-data")
 TIMEOUT = 180
@@ -21,8 +25,10 @@ def enabled(context):
 
 
 def schema():
+    access = ("HTTPS via the credential proxy only. Assigned Skill files are read-only in /skills. "
+              if project_https.HANDLES.exists() else "No network. ")
     return dict(name="execute_command", description=(
-        "Run Bash in this task's persistent /project (Git, builds and tests). No network. "
+        "Run Bash in this task's persistent /project (Git, builds and tests). " + access +
         "Installed tools are read-only under /opt/agent-data/tools. Optional inputs are exact "
         "prepared task paths copied to /inputs by basename. Optional output is one regular "
         "file basename from /project to publish to outputDirectory on success. Submit separately. "
@@ -88,8 +94,11 @@ def run(context, args):
     if output:
         target = workspace.checked_path(context, directory / output)
         workspace.protect_output(context, target)
-    with (tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryFile() as policy,
+    with (project_https.project_channel() as (mounts, launcher),
+          tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryFile() as policy,
           tempfile.TemporaryFile() as log):
+        if launcher and (skills := os.environ.get("AGENTTEAMS_PROJECT_SKILLS")):
+            mounts.extend(["--ro-bind", skills, "/skills", "--symlink", "/skills", "/tmp/skills"])
         for value in inputs:
             if not isinstance(value, str):
                 raise ValueError("Invalid input")
@@ -111,7 +120,8 @@ def run(context, args):
                 "--setenv", "PATH", "/opt/agent-data/tools/bin:/usr/local/bin:/usr/bin:/bin",
                 "--ro-bind", str(tools), str(tools), "--ro-bind", tmp, "/inputs",
                 "--bind", str(project), "/project", "--chdir", "/project",
-                "--", "/usr/bin/setpriv", "--no-new-privs", "/bin/bash", "--noprofile", "--norc", "-e", "-o", "pipefail", "-c", command]
+                *mounts, "--", "/usr/bin/setpriv", "--no-new-privs", *launcher,
+                "/bin/bash", "--noprofile", "--norc", "-e", "-o", "pipefail", "-c", command]
         try:
             proc = subprocess.run(argv, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
                                   env={}, pass_fds=(policy.fileno(),), timeout=TIMEOUT)
@@ -131,7 +141,6 @@ def run(context, args):
         return "Project command exited 0. " + message
 
 if __name__ == "__main__":
-    sys.path.insert(0, "/opt/at")
     request = json.load(sys.stdin)
     try:
         message = run(request["context"], request["arguments"])

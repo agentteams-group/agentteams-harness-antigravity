@@ -170,7 +170,7 @@ not enable shell access or native subagents. When ACP reports an
 `invoke_subagent` call, the progress card shows dispatch status, not child
 completion. The default profile keeps native tools disabled.
 
-## Offline project execution
+## Isolated project execution
 
 Use this optional Docker Worker mode with [Core #2060](https://github.com/agentscope-ai/AgentTeams/pull/2060).
 The native login profile keeps command execution off. Only an assigned Worker
@@ -184,15 +184,10 @@ Setting `allow` approves project scripts too, including code run by build plugin
    Controller. The host needs unprivileged user namespaces and, on AppArmor
    systems, the AgentTeams Bubblewrap profile. Keep normal Docker resource limits
    and a storage quota for build workloads.
-2. Run `bash coding-seccomp.sh docker-default.json > coding.json` with a trusted
-   Docker default profile. Review the diff. The selected Worker container needs
-   namespace creation and mount syscalls for Bubblewrap setup. Project code
-   receives a further seccomp filter denying namespace and mount operations.
-   Mount the reviewed JSON read-only inside the Controller, set
-   `AGENTTEAMS_ANTIGRAVITY_SECCOMP_FILE` to that path and set
-   `AGENTTEAMS_ANTIGRAVITY_CODING_UIDS` to the comma-separated resource UIDs
-   of trusted Workers. Recreate the containers without changing member UIDs.
-   Without opt-in the original offline Python tool remains available.
+2. With the matching Docker Controller, the managed Worker receives the
+   Bubblewrap setup profile and the project volume. Project code receives a
+   further seccomp filter denying namespace and mount operations. Recreate
+   containers without changing member UIDs when upgrading the Harness.
 3. Install Linux tools and offline dependencies as an operator in the Worker
    volume under `/opt/agent-data/tools`. Put executables in its `bin` directory.
    Provide a **credential-free** project copy in
@@ -201,6 +196,26 @@ Setting `allow` approves project scripts too, including code run by build plugin
    files, embedded tokens and authenticated Git remotes before import.
    Task files, including hidden build files, are visible to the model via commands.
    Do not reuse an old task ID for an unrelated project.
+
+### Approved HTTPS for assigned Skills
+
+This image advertises `io.agentteams.harness.envproxy=project-https-v1`.
+Use a matching Docker Controller and EnvProxy build. When private variables
+are configured, the Controller starts a separate unprivileged TLS listener.
+It leaves login, ACP model traffic and the system trust store unchanged.
+The root bridge receives a file of opaque handles. Only an approved
+`execute_command` gets a temporary copy and a read-only view of the assigned
+Skill packages under `/skills/<name>`. The bridge checks the package contents
+against the current turn before execution. Bash and Python scripts use their
+normal environment names. Clients must honor HTTPS proxy and CA settings.
+The command can reach HTTPS on port 443 through a per-command relay. Direct
+networking remains isolated. The separate `run_python` tool stays offline.
+
+The Controller checks each credential and the resolved HTTPS hostname
+independently of command approval. Dashboard administrators can deny, allow
+once, or remember the exact hostname for this Worker and credential name.
+Only authorize trusted recipients. A recipient can store or return the key. The proxy blocks private and loopback IP destinations for this
+channel. Missing private configuration keeps project commands offline.
 
 ### Task behavior
 
@@ -215,7 +230,7 @@ The existing `read_text` and `write_text` boundaries remain unchanged.
 
 The sandbox gets a new PID and network namespace, no login or member home,
 no service environment or Docker socket, a disposable home in `/tmp` and
-no host procfs. Remote Git and online dependency downloads are unavailable.
+no host procfs. Without approved HTTPS, use offline dependencies and Git.
 Some compilers and build daemons require additional runtime files. Prefer
 offline builds without background daemons. Each call has a 180-second wall
 limit, 150 CPU seconds per process, a 256 MiB file limit, a 16 GiB virtual
