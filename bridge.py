@@ -220,7 +220,8 @@ class Bridge:
             except (UnicodeError, RuntimeError, OSError, ValueError):
                 text += "\nCould not load the attachment. Do not assume its contents."
         instructions = role_instructions(role)
-        instructions += "\n" + "\n".join((self.assets.current or {}).values())
+        selected = self.assets.current or {}
+        instructions += "\n" + "\n".join(selected.values())
         start = time.monotonic()
         with self.login.lock:
             if self.login.epoch != epoch or self.login.paused():
@@ -233,6 +234,7 @@ class Bridge:
         def interrupted():
             return self.login.epoch != epoch or adapter.failed or (not adapter.in_operation and stop())
         adapter = Turn(env, client, msg, context or prepare(role, msg, env), stop, identity, owner)
+        adapter.skill_snapshot = getattr(selected, "packages", {})
         record = Record(msg, identity, owner, self.managed.matrix if self.managed else None)
         if adapter.interaction:
             adapter.interaction.receipts = self
